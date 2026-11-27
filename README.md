@@ -74,7 +74,7 @@ macOS does not offer the Windows WASAPI speaker loopback used by this host. To s
 
 There is no single fixed “theoretical minimum” for an interactive stream. Capture scheduling, hardware encode and decode, network RTT/jitter, browser buffering, and display refresh each add time. Removing all buffering can cause stalls and lost frames; pushing compression harder can lower image quality. DK Remote uses native host capture, hardware H.264, no B frames, short host queues, low delay muxing, and fast WebCodecs playback where supported. **Stable quality** keeps the configured bitrate budget; **Adaptive bandwidth** can reduce it when the network cannot sustain it. For the cleanest picture, use **Sharp** in the host window and **Stable quality** in the browser.
 
-Fast playback draws decoded frames directly to a canvas, bypassing the standard video playback queue. Browsers without fast playback support use standard playback; failed or stalled fast playback reconnects using standard playback. The **Playback** control lets you choose either mode and remembers your choice. Receiver buffering hints request 0 ms for video and 20 ms for audio; the sender's default playout hint is 0–40 ms (`DK_PLAYOUT_MAX_MS` overrides it). Browsers can retain more buffering than requested. These changes preserve the resolution and encoder quality settings. If speaker audio is suspended, click the stream or a control once to enable it.
+Fast playback draws decoded frames directly to a canvas, bypassing the standard video playback queue. Chrome delivers frames to fast playback before WebRTC reorders them, so the receiver decodes in H.264 frame order. When a lost packet is being retransmitted, it holds later frames for roughly two round trips. If the missing frame never arrives, the picture freezes cleanly on the last good frame until the next keyframe (at most one GOP, 1 second by default; `DK_GOP` changes it). Decoder errors rebuild the decoder in place. A stall or error reconnects in fast mode up to twice in 90 seconds before switching to standard playback. Browsers that cannot run fast playback use standard playback immediately. Diagnostics → **Dropped frames** shows frames held for repair and waits for a keyframe. The **Playback** control lets you choose either mode and remembers your choice. Receiver buffering hints request 0 ms for video and 20 ms for audio; the sender's default playout hint is 0–40 ms (`DK_PLAYOUT_MAX_MS` overrides it). Browsers can retain more buffering than requested. These changes preserve the resolution and encoder quality settings. If speaker audio is suspended, click the stream or a control once to enable it.
 
 H.264 is lossy and normally uses 4:2:0 chroma. When display sizes differ, the receiver scales the picture to fit. The default sharp budget is 14 Mbps target / 20 Mbps peak. Higher resolutions or detailed motion can benefit from more bitrate, provided the connection has room for it. Before starting the host, for example:
 
@@ -90,8 +90,23 @@ Increase both while watching **Diagnostics** for packet loss, bitrate, dropped f
 
 Diagnostics shows **Network RTT (ICE)** separately from **Control channel RTT**, which measures ping replies through the host application. Compare both when investigating unexpectedly high RTT, including on a home network. Fast playback's **Complete frame → canvas submit** timing excludes packet assembly and actual screen presentation, so it cannot be directly compared with standard playback's **Receive → display** timing. Diagnostics cannot directly measure capture and encode or true input-to-pixel latency; that needs an external high-speed camera or similar timing setup. The practical goal is the lowest measured latency at a resolution and bitrate the connection holds without visible quality loss or frame drops.
 
+## Stable address with a named Cloudflare tunnel
+
+Quick tunnels (`*.trycloudflare.com`) are free and need no account, but Cloudflare gives no uptime guarantee and each restart changes the address. If your domain uses Cloudflare DNS, a named tunnel gives a fixed hostname, such as `remote.example.com`, and a blob that stays valid across restarts:
+
+1. In the Cloudflare dashboard, open **Zero Trust → Networks → Tunnels**, create a **cloudflared** tunnel, and copy its token.
+2. Add a **public hostname** to the tunnel, for example `remote` on your domain, with service `http://localhost:8765`.
+3. Next to `remote_host.py`, create `remote_tunnel.json` (git ignores it):
+
+```json
+{"hostname": "remote.example.com", "token": "PASTE-THE-TUNNEL-TOKEN"}
+```
+
+Alternatively, set `DK_TUNNEL_HOSTNAME` and `DK_TUNNEL_TOKEN`. The host passes the token to cloudflared through the environment, not the command line. Treat the token as a password. The tunnel only carries signaling; video and input go peer-to-peer over WebRTC, so a tunnel or relay server does not shorten stream latency. If tunnel connections drop on your network, try `DK_TUNNEL_PROTOCOL=http2`.
+
 ## Troubleshooting
 
+- **Tunnel keeps dropping:** The host restarts cloudflared automatically, with backoff. It also checks the public address every 30 seconds and restarts a tunnel that stopped answering. A quick tunnel gets a new address on each restart, so copy the new blob from the host window. For an address that never changes, use a named tunnel (below).
 - **Tunnel unavailable or host is down:** Check that DK Remote is running and showing a fresh connection blob. Paste it into the HTML receiver terminal. The log shows connection progress and retry details; type `cancel` to stop retrying. `es <blob>` checks host reachability and HTTP latency without starting a stream.
 - **Connection link rejected:** Copy a fresh connection blob from the host window. It contains the access proof; no separate secret entry is needed.
 - **Windows: picture is scaled:** Match the primary display to the receiver's width and height for sharper text, or use the optional virtual monitor. A mismatch still streams.
@@ -101,5 +116,7 @@ Diagnostics shows **Network RTT (ICE)** separately from **Control channel RTT**,
 - **Encoder failed:** Check `ffmpeg -hide_banner -encoders` for `h264_nvenc`, `h264_amf`, `h264_mf`, `h264_qsv`, or `h264_videotoolbox`. Update the GPU driver or FFmpeg. The host logs each attempt and rejects software fallback.
 - **Connection fails after signaling:** Check that both devices permit WebRTC UDP and STUN. The tunnel only carries signaling; this build has no TURN relay.
 - **Choppy video:** Check Diagnostics for lost packets, queue skips, bitrate, and decode time. Try the direct LAN path, lower `DK_BITRATE`/`DK_MAXRATE` if the network is saturated, or compare receiver playback modes. Lowering bitrate can reduce image quality.
+
+The host keeps the PC and its display awake while it runs, because sleep stops capture and drops the tunnel. Set `DK_KEEP_AWAKE=0` before starting to allow sleep. On Windows the host also requests 1 ms timer resolution and above-normal priority, and it sends video through a selector event loop. Windows' default loop sends one UDP packet per loop turn, which delays and spreads out large frames.
 
 The host keeps its underlying secret in `remote_secret.txt` and UI choices, including the Windows display choice, in `remote_settings.json`. Keep the secret and every connection link private. Python packages install into `.venv` in this folder.

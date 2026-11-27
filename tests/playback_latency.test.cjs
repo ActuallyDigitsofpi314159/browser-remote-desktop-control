@@ -68,18 +68,85 @@ test('fast-renderer stalls recover, while hidden tabs and retired peers do not t
   assert.deepEqual(failures, ['decoded video stopped progressing']);
 });
 
-test('fast-renderer errors switch to standard playback once, ignoring retired peers', () => {
+test('fast-renderer failures retry fast playback before switching to standard once', () => {
   const peer = {}, reconnects = [];
-  const context = vm.createContext({pc:peer,fastBlocked:false,fastFailureReason:'',
+  const context = vm.createContext({pc:peer,fastBlocked:false,fastFailureReason:'',fastRestarts:[],Date,
     playbackUi:()=>{},notifyInput:()=>{},scheduleReconnect:reason=>reconnects.push(reason)});
   vm.runInContext(source('function failFastPlayback(', 'function checkFastPlayback('), context);
   context.failFastPlayback({}, 'retired peer');
   assert.equal(context.fastBlocked, false);
-  context.failFastPlayback(peer, 'decoder unavailable');
-  context.failFastPlayback(peer, 'duplicate error');
+  context.failFastPlayback(peer, 'stall one');
+  context.failFastPlayback(peer, 'stall two');
+  assert.equal(context.fastBlocked, false);
+  assert.deepEqual(reconnects, ['Restarting fast playback: stall one.', 'Restarting fast playback: stall two.']);
+  context.failFastPlayback(peer, 'stall three');
   assert.equal(context.fastBlocked, true);
-  assert.equal(context.fastFailureReason, 'decoder unavailable');
+  assert.equal(context.fastFailureReason, 'stall three');
+  context.failFastPlayback(peer, 'duplicate error');
+  assert.equal(reconnects.at(-1), 'Switching to standard playback: stall three.');
+  assert.equal(reconnects.length, 3);
+});
+
+test('fatal fast-renderer errors switch to standard playback immediately', () => {
+  const peer = {}, reconnects = [];
+  const context = vm.createContext({pc:peer,fastBlocked:false,fastFailureReason:'',fastRestarts:[],Date,
+    playbackUi:()=>{},notifyInput:()=>{},scheduleReconnect:reason=>reconnects.push(reason)});
+  vm.runInContext(source('function failFastPlayback(', 'function checkFastPlayback('), context);
+  context.failFastPlayback(peer, 'decoder unavailable', true);
+  assert.equal(context.fastBlocked, true);
   assert.deepEqual(reconnects, ['Switching to standard playback: decoder unavailable.']);
+});
+
+// Baseline SPS with log2_max_frame_num = 4, then IDR/P slices carrying frame_num.
+const SPS = [0,0,0,1,0x67,0x42,0xc0,0x1f,0xc0,0x80];
+function h264Frame(frameNum, key) {
+  const slice = [0,0,0,1,key ? 0x65 : 0x41,0xe0 | (frameNum << 1) | 1,0x80];
+  return {type:key ? 'key' : 'delta', timestamp:frameNum * 1500,
+    data:Uint8Array.from(key ? SPS.concat(slice) : slice).buffer};
+}
+function orderedWorker() {
+  const messages = [], decoded = [], queue = [];
+  let wake = null;
+  class Decoder {
+    constructor(callbacks) { this.callbacks=callbacks; this.decodeQueueSize=0; this.state='unconfigured'; }
+    static async isConfigSupported(config) { return {supported:true,config}; }
+    configure() { this.state='configured'; }
+    decode(chunk) {
+      decoded.push(chunk.data[chunk.data.length - 2] >> 1 & 15);
+      this.callbacks.output({timestamp:chunk.timestamp,displayWidth:64,displayHeight:64,close(){}});
+    }
+  }
+  const context = vm.createContext({self:{},performance,setTimeout,clearTimeout,VideoDecoder:Decoder,
+    EncodedVideoChunk:class {constructor(options){Object.assign(this, options);}},postMessage:message=>messages.push(message)});
+  vm.runInContext(source('function fastPlaybackWorker(', 'function startFastPlayback('), context);
+  context.fastPlaybackWorker();
+  const readable = {getReader:()=>({read:()=>queue.length ? Promise.resolve(queue.shift()) :
+    new Promise(resolve=>{wake=resolve;}),cancel:async()=>{}})};
+  context.self.onmessage({data:{type:'start',canvas:{getContext:()=>({drawImage(){}})},readable}});
+  return {messages, decoded, push(frame) {
+    const item = {done:false,value:frame};
+    if (wake) { const resolve = wake; wake = null; resolve(item); } else { queue.push(item); }
+  }};
+}
+const settle = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+test('fast worker decodes NACK-repaired frames in frame_num order, not arrival order', async () => {
+  const worker = orderedWorker();
+  for (const [n, key] of [[0,true],[1],[3],[4],[2],[5]]) { worker.push(h264Frame(n, key)); await settle(1); }
+  await settle(5);
+  assert.deepEqual(worker.decoded, [0,1,2,3,4,5]);
+  assert.equal(worker.messages.some(message=>message.type==='error'), false);
+});
+
+test('fast worker freezes cleanly after an unrepaired loss and resumes at the next keyframe', async () => {
+  const worker = orderedWorker();
+  for (const [n, key] of [[0,true],[1],[3],[4]]) { worker.push(h264Frame(n, key)); await settle(1); }
+  await settle(150);  // Longer than the default repair window; frame 2 never arrives.
+  worker.push(h264Frame(5)); await settle(1);
+  worker.push(h264Frame(0, true)); await settle(1);
+  worker.push(h264Frame(1)); await settle(5);
+  assert.deepEqual(worker.decoded, [0,1,0,1]);
+  assert.ok(worker.messages.some(message=>message.type==='phase'&&/keyframe after loss/.test(message.phase)));
 });
 
 test('worker requests low-latency decoding, renders and closes decoded frames', async () => {

@@ -32,7 +32,7 @@ from pynput.mouse import Controller as MouseController, Button
 HOST = "127.0.0.1"
 BIND_HOST = os.environ.get("DK_BIND_HOST", HOST)
 PORT = 8765
-BUILD_VERSION = "2026.10.24.5"
+BUILD_VERSION = "2026.11.27.1"
 IS_MAC = sys.platform == "darwin"
 FPS = int(os.environ.get("DK_FPS", "60"))
 WIDTH = 1366
@@ -122,9 +122,16 @@ H264_NAL_HEADER = re.compile(rb"\x00\x00\x01(.)", re.DOTALL)
 def mark_h264_keyframe(packet):
     # With noparse, the container does not reliably mark IDRs. Detect them
     # directly so backlog recovery still skips only to a decodable frame.
+    # Parameter sets and SEI precede the first slice, so stop at that slice
+    # instead of copying and scanning every byte of every frame.
     if LOW_DELAY_DEMUX and not packet.is_keyframe:
-        packet.is_keyframe = any((match[1][0] & 31) == 5
-                                 for match in H264_NAL_HEADER.finditer(bytes(packet)))
+        for match in H264_NAL_HEADER.finditer(memoryview(packet)):
+            nal_type = match[1][0] & 31
+            if nal_type == 5:
+                packet.is_keyframe = True
+                break
+            if nal_type == 1:
+                break
     return packet
 
 
@@ -148,6 +155,99 @@ def request_admin_restart():
     return result is not None and result > 32
 
 
+def tune_host_process():
+    """Reduce scheduling jitter for the Python thread that packetizes video."""
+    if os.name != "nt":
+        return
+    try:
+        # 1 ms timer resolution for this process (Windows 10 2004+ scopes it
+        # per process). The 15.6 ms default quantizes every loop wake-up.
+        ctypes.windll.winmm.timeBeginPeriod(1)
+    except Exception as exc:
+        print("[latency] Timer resolution unchanged:", exc)
+    try:
+        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x8000)
+    except Exception as exc:
+        print("[latency] Process priority unchanged:", exc)
+
+
+_caffeinate = None
+
+
+def keep_awake():
+    """Sleep stops capture and drops the tunnel, so hold it off while hosting."""
+    global _caffeinate
+    if os.environ.get("DK_KEEP_AWAKE", "1") == "0":
+        return
+    try:
+        if os.name == "nt":
+            # ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED, held by
+            # the main thread for the life of the process.
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x1 | 0x2)
+        elif IS_MAC and _caffeinate is None and shutil.which("caffeinate"):
+            _caffeinate = subprocess.Popen(["caffeinate", "-dimsu", "-w", str(os.getpid())],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:
+        print("[power] Could not prevent sleep:", exc)
+
+
+def new_server_loop():
+    # Windows' default Proactor loop sends UDP one datagram per completion
+    # callback, so a keyframe's hundreds of RTP packets leave over hundreds of
+    # loop iterations. The selector loop calls sendto() immediately.
+    return asyncio.SelectorEventLoop() if os.name == "nt" else asyncio.new_event_loop()
+
+
+TUNNEL_FILE = BASE / "remote_tunnel.json"
+
+
+def tunnel_config():
+    """Named Cloudflare tunnel (stable hostname) from env or remote_tunnel.json."""
+    token = os.environ.get("DK_TUNNEL_TOKEN", "").strip()
+    hostname = os.environ.get("DK_TUNNEL_HOSTNAME", "").strip()
+    if not (token and hostname):
+        try:
+            data = json.loads(TUNNEL_FILE.read_text(encoding="utf-8"))
+            token = token or str(data.get("token", "")).strip()
+            hostname = hostname or str(data.get("hostname", "")).strip()
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+    hostname = re.sub(r"^https?://", "", hostname.lower()).rstrip("/")
+    if token and hostname:
+        if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", hostname):
+            raise ValueError("Tunnel hostname must look like remote.example.com")
+        return {"token": token, "hostname": hostname}
+    return None
+
+
+def cloudflared_command(exe, named):
+    command = [exe, "tunnel", "--no-autoupdate"]
+    protocol = os.environ.get("DK_TUNNEL_PROTOCOL", "").lower()
+    if protocol in ("quic", "http2"):
+        command += ["--protocol", protocol]
+    if named:
+        return command + ["run"]  # The token is passed as TUNNEL_TOKEN, not argv.
+    return command + ["--url", f"http://{HOST}:{PORT}"]
+
+
+def tunnel_reachable(address, timeout=10):
+    """False only when Cloudflare cannot reach this host through the tunnel."""
+    import urllib.error
+    import urllib.request
+    request = urllib.request.Request(address.rstrip("/") + "/health",
+                                     headers={"User-Agent": "DK-Remote-tunnel-check"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status < 500
+    except urllib.error.HTTPError as exc:
+        # 502/503/504/530 are Cloudflare's "origin or tunnel unavailable"
+        # answers. Anything else (for example a zone firewall challenge)
+        # still proves the edge reached this tunnel.
+        return exc.code not in (502, 503, 504, 530)
+    except Exception:
+        return False
+
+
 def quick_tunnel_url(message):
     match = re.search(r"https://([a-zA-Z0-9-]+)\.trycloudflare\.com\b", message)
     if match and match.group(1).lower() not in ("api", "www"):
@@ -165,9 +265,10 @@ def connection_code(hostname):
 
 
 def connection_link(address):
-    match = re.fullmatch(r"https://([a-z0-9-]+\.trycloudflare\.com)/?", address.lower())
+    # Quick tunnels use *.trycloudflare.com; named tunnels use your own hostname.
+    match = re.fullmatch(r"https://([a-z0-9-]+(?:\.[a-z0-9-]+)+)/?", address.lower())
     if not match:
-        raise ValueError("Expected a Cloudflare tunnel address")
+        raise ValueError("Expected an https tunnel address")
     return "https://" + match.group(1) + "/#" + connection_code(match.group(1))
 
 
@@ -1001,18 +1102,19 @@ class SpeakerLoopbackTrack(MediaStreamTrack):
     def stop(self):
         self.stopping.set()
         super().stop()
-KEY_MAP = {
-    "Enter": Key.enter, "Backspace": Key.backspace, "Tab": Key.tab,
-    "Escape": Key.esc, "Shift": Key.shift, "Control": Key.ctrl,
-    "Alt": Key.alt, "Meta": Key.cmd, "CapsLock": Key.caps_lock,
-    "Delete": Key.delete, "Insert": Key.insert, "Home": Key.home,
-    "End": Key.end, "PageUp": Key.page_up, "PageDown": Key.page_down,
-    "ArrowUp": Key.up, "ArrowDown": Key.down, "ArrowLeft": Key.left,
-    "ArrowRight": Key.right, "PrintScreen": Key.print_screen,
-    "Pause": Key.pause, "ScrollLock": Key.scroll_lock, "NumLock": Key.num_lock,
-}
-for i in range(1, 13):
-    KEY_MAP["F" + str(i)] = getattr(Key, "f" + str(i))
+# pynput's macOS backend has no insert/print_screen/pause/scroll_lock/num_lock,
+# so map only the keys this platform defines instead of failing at import.
+KEY_MAP = {name: getattr(Key, attribute) for name, attribute in {
+    "Enter": "enter", "Backspace": "backspace", "Tab": "tab",
+    "Escape": "esc", "Shift": "shift", "Control": "ctrl",
+    "Alt": "alt", "Meta": "cmd", "CapsLock": "caps_lock",
+    "Delete": "delete", "Insert": "insert", "Home": "home",
+    "End": "end", "PageUp": "page_up", "PageDown": "page_down",
+    "ArrowUp": "up", "ArrowDown": "down", "ArrowLeft": "left",
+    "ArrowRight": "right", "PrintScreen": "print_screen",
+    "Pause": "pause", "ScrollLock": "scroll_lock", "NumLock": "num_lock",
+    **{"F" + str(i): "f" + str(i) for i in range(1, 13)},
+}.items() if hasattr(Key, attribute)}
 
 
 def resolve_key(name):
@@ -1122,7 +1224,10 @@ def build_ffmpeg(selected, quality="sharp", bitrate_cap=None):
     command = [exe, "-hide_banner", "-loglevel", "warning",
             "-fflags", "nobuffer", "-flags", "low_delay"]
     if IS_MAC:
-        command += ["-f", "avfoundation", "-framerate", str(FPS),
+        # Request NV12 from the capture service. Otherwise AVFoundation picks
+        # UYVY and FFmpeg converts every full-resolution frame in software
+        # before VideoToolbox. Unsupported formats fall back automatically.
+        command += ["-f", "avfoundation", "-framerate", str(FPS), "-pixel_format", "nv12",
                     "-capture_cursor", "0", "-i", f'Capture screen {selected["output"]}:none']
     elif selected["adapter"]:
         command += ["-init_hw_device", f'd3d11va=cap:{selected["adapter"]}',
@@ -1502,9 +1607,16 @@ def _handle_control_message(channel, raw, track=None, selected=None, audio=None,
                 channel, input_state, msg.get("key", "Escape")))
         return
     if kind == "ping":
+        if channel.readyState != "open":
+            return
+        channel.send(json.dumps({"type": "pong", "id": msg.get("id")}))
+        # Diagnostics refresh once a second; the pong alone keeps RTT current.
+        now = time.monotonic()
+        if now - getattr(channel, "_dk_info_at", 0) < 1:
+            return
+        channel._dk_info_at = now
         video = video_settings(quality, pipeline.rate.cap if pipeline else None)
         if channel.readyState == "open":
-            channel.send(json.dumps({"type": "pong", "id": msg.get("id")}))
             channel.send(json.dumps({"type": "host_info", "captureMode": CAPTURE_LABEL,
                                      "hostPlatform": "macOS" if IS_MAC else "Windows",
                                      "hostBuild": BUILD_VERSION,
@@ -1926,6 +2038,8 @@ def desktop_gui():
     server_loop = None
     server_stop = None
     tunnel = None
+    tunnel_retry = None
+    tunnel_failures = 0
     running = False
     closing = False
     quality = tk.StringVar(value=QUALITY_MODE)
@@ -2040,7 +2154,7 @@ def desktop_gui():
 
     def server_worker():
         nonlocal server_loop, server_stop
-        loop = asyncio.new_event_loop()
+        loop = new_server_loop()
         asyncio.set_event_loop(loop)
         server_loop = loop
         server_stop = asyncio.Event()
@@ -2064,15 +2178,21 @@ def desktop_gui():
             server_loop = None
             events.put(("stopped", None))
 
-    def tunnel_reader(process):
+    def tunnel_reader(process, named):
         last_error = ""
+        announced = False
         try:
             for line in iter(process.stdout.readline, b""):
                 message = line.decode(errors="replace").rstrip()
                 print("[cloudflared]", message)
-                address = quick_tunnel_url(message)
+                address = ("https://" + named["hostname"]
+                           if named and not announced and "Registered tunnel connection" in message
+                           else None if named else quick_tunnel_url(message))
                 if address:
+                    announced = True
                     events.put(("url", (process, address)))
+                    threading.Thread(target=tunnel_watchdog, args=(process, address),
+                                     name="DK tunnel watchdog", daemon=True).start()
                 if " ERR " in message or "failed to " in message.lower():
                     last_error = message[:300]
             code = process.wait()
@@ -2082,6 +2202,50 @@ def desktop_gui():
             events.put(("tunnel_error", (process, detail)))
         except Exception as exc:
             events.put(("tunnel_error", (process, str(exc))))
+
+    def tunnel_watchdog(process, address):
+        # cloudflared can stay running after Cloudflare drops a quick tunnel.
+        # Probe the public address; after it has worked once, three straight
+        # failures restart cloudflared (the reader then schedules the restart).
+        healthy, failures = False, 0
+        while process.poll() is None:
+            for _ in range(30):
+                if process.poll() is not None:
+                    return
+                time.sleep(1)
+            if tunnel_reachable(address):
+                healthy, failures = True, 0
+                continue
+            failures += 1
+            if healthy and failures >= 3:
+                print("[cloudflared] Public address stopped answering; restarting the tunnel.")
+                process.terminate()
+                return
+
+    def schedule_tunnel_restart(detail):
+        nonlocal tunnel_retry, tunnel_failures
+        if tunnel_retry is not None or not running or closing:
+            return
+        tunnel_failures += 1
+        delay = min(60, 2 ** min(tunnel_failures, 6))
+        named = tunnel_settings()
+        if not named:
+            url.set("Tunnel restarting… a new blob will appear here")
+        status.set(f"{detail} Restarting the tunnel in {delay} s.")
+
+        def retry():
+            nonlocal tunnel_retry
+            tunnel_retry = None
+            if running and not closing:
+                start_tunnel()
+        tunnel_retry = root.after(delay * 1000, retry)
+
+    def tunnel_settings():
+        try:
+            return tunnel_config()
+        except ValueError as exc:
+            status.set(str(exc))
+            return None
 
     def start_tunnel():
         nonlocal tunnel
@@ -2097,15 +2261,20 @@ def desktop_gui():
         if not exe:
             status.set("Host ready, but cloudflared was not found. Run the setup script, then restart DK Remote.")
             return
+        named = tunnel_settings()
         try:
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-            tunnel = subprocess.Popen([exe, "tunnel", "--url", f"http://{HOST}:{PORT}"],
+            env = dict(os.environ)
+            if named:
+                env["TUNNEL_TOKEN"] = named["token"]
+            tunnel = subprocess.Popen(cloudflared_command(exe, bool(named)),
                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                      creationflags=flags)
-            threading.Thread(target=tunnel_reader, args=(tunnel,), daemon=True).start()
-            status.set("Host ready; waiting for Cloudflare tunnel address…")
+                                      creationflags=flags, env=env)
+            threading.Thread(target=tunnel_reader, args=(tunnel, named), daemon=True).start()
+            status.set(f'Host ready; connecting named tunnel {named["hostname"]}…' if named else
+                       "Host ready; waiting for Cloudflare tunnel address…")
         except Exception as exc:
-            status.set("Host ready, but cloudflared could not start: " + str(exc))
+            schedule_tunnel_restart("cloudflared could not start: " + str(exc) + ".")
 
     def start():
         nonlocal worker, running, closing
@@ -2138,7 +2307,11 @@ def desktop_gui():
         worker.start()
 
     def stop():
-        nonlocal running, tunnel
+        nonlocal running, tunnel, tunnel_retry, tunnel_failures
+        if tunnel_retry is not None:
+            root.after_cancel(tunnel_retry)
+            tunnel_retry = None
+        tunnel_failures = 0
         if tunnel and tunnel.poll() is None:
             tunnel.terminate()
         tunnel = None
@@ -2160,7 +2333,7 @@ def desktop_gui():
     ttk.Button(root, text="Refresh display status", command=check_display).pack(fill="x")
 
     def poll():
-        nonlocal running
+        nonlocal running, tunnel_failures
         while True:
             try:
                 kind, value = events.get_nowait()
@@ -2172,11 +2345,13 @@ def desktop_gui():
                 elif server_loop and server_stop:
                     server_loop.call_soon_threadsafe(server_stop.set)
             elif kind == "url" and running and value[0] is tunnel:
+                tunnel_failures = 0
                 url.set(connection_blob(value[1]))
-                status.set("Ready. Copy the connection blob to the receiving device.")
+                status.set("Ready. Copy the connection blob to the receiving device." +
+                           (" This named-tunnel blob stays the same across restarts."
+                            if not value[1].endswith(".trycloudflare.com") else ""))
             elif kind == "tunnel_error" and running and value[0] is tunnel:
-                url.set("Tunnel unavailable")
-                status.set(value[1])
+                schedule_tunnel_restart(value[1])
             elif kind == "error" and running:
                 status.set(value)
             elif kind == "stopped":
@@ -2209,7 +2384,10 @@ def desktop_gui():
     root.protocol("WM_DELETE_WINDOW", close)
     def refresh_display():
         if not closing:
-            check_display()
+            # While hosting, the session watcher tracks the display; skipping
+            # the extra enumeration avoids periodic work beside live capture.
+            if not running:
+                check_display()
             root.after(2500, refresh_display)
     refresh_display()
     poll()
@@ -2261,6 +2439,8 @@ def main():
             return
         raise
     FFMPEG_EXE = exe
+    tune_host_process()
+    keep_awake()
     print("\n============================================================")
     print(" DK REMOTE - WEBRTC + HARDWARE H.264")
     print(f" Build            : {BUILD_VERSION}")
@@ -2297,7 +2477,8 @@ def main():
     if (os.name == "nt" or IS_MAC) and os.environ.get("DK_NO_GUI") != "1":
         desktop_gui()
     else:
-        web.run_app(make_app(), host=BIND_HOST, port=PORT, access_log=None, print=None)
+        web.run_app(make_app(), host=BIND_HOST, port=PORT, access_log=None, print=None,
+                    loop=new_server_loop())
 
 
 if __name__ == "__main__":
