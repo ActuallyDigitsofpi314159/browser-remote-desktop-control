@@ -41,7 +41,7 @@ For a virtual screen, follow the Mac instructions below. Enter its **Mac screen 
 
 1. Open `remote_client_low_latency.html` on the receiving device. The black terminal stays in the current tab and starts with **Welcome!**. There are no setup buttons.
 2. Copy the single **Connection blob** from the Python host window and paste it into the terminal prompt. Pasting automatically opens an `about:blank` tab titled **Loading...**, unpacks the blob, and starts connecting. Legacy connection links still work. If popups are blocked, allow popups for the receiver and type `connect` or paste again.
-3. Type commands and press Enter: `s` toggles sound, `a` chooses adaptive bandwidth, and `q` or `stable` chooses stable quality. Defaults remain sound on, stable quality, and standard playback; saved bandwidth preferences are respected. `help` lists all commands, `status` shows settings, and `cancel` stops connection attempts and automatic retries.
+3. Type commands and press Enter: `s` toggles sound, `a` chooses adaptive bandwidth, and `q` or `stable` chooses stable quality. Defaults are sound on, stable quality, and fast playback; saved bandwidth and playback preferences are respected. `help` lists all commands, `status` shows settings, and `cancel` stops connection attempts and automatic retries.
 4. Enter `es <blob>` to estimate latency without starting a stream. It runs one warm-up and five timed HTTP health requests, then reports median/best/worst round-trip time and a rough half-RTT estimate. These samples include tunnel and host processing, do not validate the access proof, and do not measure the WebRTC media route or input-to-screen latency. Pasting a complete `es <blob>` command also runs it immediately.
 5. The connection terminal records decoding, host address, receiver settings, ICE candidates, signaling timing, build versions, peer state, and incoming tracks. Errors include host/tunnel/network checks and retry information. The terminal gives way to the stream when video starts playing. Hold **Alt for half a second** to show or hide the controls menu; **Diagnostics** shows stream and latency details.
 
@@ -60,6 +60,38 @@ The browser reports `screen.width × devicePixelRatio` and `screen.height × dev
 
 The Windows encoder order is NVIDIA NVENC, AMD AMF, Media Foundation hardware H.264, then Intel QSV. The host tries the next available encoder if one fails to start. Media Foundation can use a compatible hardware encoder on AMD or Intel systems. To choose one explicitly, set `$env:DK_ENCODER='amf'`, `'mf'`, `'qsv'`, or `'nvenc'` in PowerShell before starting. For a physical display other than the primary one, choose `manual` and set its DXGI adapter/output indexes with `DK_DISPLAY_ADAPTER_INDEX` and `DK_DISPLAY_OUTPUT_INDEX`. The `DK_CAPTURE_DISPLAY` environment variable can also select `primary`, `virtual`, or `manual` and overrides the saved host-window choice.
 
+### Automatic virtual display (Windows, works with Sunshine)
+
+Choose **virtual-auto** under **Capture display** and the host switches displays for you:
+
+| | Physical monitors | MTT virtual display |
+|---|---|---|
+| Nobody connected | On, normal layout | Disabled; the mouse cannot reach it |
+| DK Remote or Moonlight (Sunshine) connected | Off | On, at the requested resolution |
+| Last connection ends | Back on | Disabled again |
+
+A small shared component, `display_manager.py`, tracks which apps are streaming. DK Remote and Sunshine each hold a *lease*, and the layout only returns to normal when the last lease ends. Set it up once:
+
+1. Install the MTT Virtual Display Driver (`setup_windows.ps1 -VirtualDisplay`) and add the receiver resolutions in Virtual Display Control, as above. You will not need Virtual Display Control after that.
+2. In an administrator PowerShell, run `powershell -NoProfile -ExecutionPolicy Bypass -File .\install_display_manager.ps1`. It registers two scheduled tasks: the manager (at sign-in, with administrator rights, restarted if it stops) and a startup recovery task. At the end it prints the exact Sunshine commands for this folder.
+3. In the Sunshine web UI, **Configuration → General → Command Preparations**, add the printed commands (*Do*: `... display_manager.py acquire sunshine`, *Undo*: `... display_manager.py release sunshine`, not elevated). Remove older commands that toggle MTT or monitors. In **Audio/Video**, set **Display Device configuration** to *Disabled* and leave **Output Name** empty: while streaming, MTT is the only display, so it is the primary one. Sunshine passes the client's resolution and frame rate to the *Do* command.
+4. In DK Remote, choose **virtual-auto**, then start DK Remote and Sunshine as usual.
+
+To test without a client, run `.\.venv\Scripts\python.exe display_manager.py test 10`. It switches to MTT and switches back after 10 seconds. `display_manager.py status` lists the monitors and the current lease holders.
+
+**Unexpected disconnects and restarts.**
+
+- A lease ends when its app releases it or when that app's process exits. A crashed DK Remote or Sunshine therefore returns the desktop within a few seconds.
+- The streaming layout is never saved to Windows' display database, so after a restart Windows comes back with the normal layout.
+- The startup task also disables the MTT device before sign-in, so the sign-in screen is always on the physical monitors.
+- If the manager itself stops, the scheduled task restarts it and it restores the monitors when no lease is live.
+- **Ctrl+Alt+Shift+F12** restores the physical monitors at any time and pauses switching for 5 minutes.
+- If the keyboard shortcut is unavailable, restarting the PC always brings the monitors back.
+
+`%ProgramData%\DKRemote\display\manager.log` records every switch. `config.json` in that folder can change the defaults, for example `{"disable_device_when_idle": false}` to keep the device enabled but detached.
+
+Sunshine runs its *Undo* command when the streamed app ends, so if a Moonlight client disconnects without quitting, Sunshine's lease stays until Sunshine ends that session.
+
 ### Mac virtual screen
 
 The host captures the selected macOS display and does not change its resolution automatically. Use a physical display, or create a virtual screen with [BetterDisplay](https://github.com/waydabber/BetterDisplay): **App menu → Tools → Displays and Virtual Screens → Create New Virtual Screen** (or **Settings → Displays → Overview**). For the sharpest image, choose or add the receiver's pixel dimensions. Check the **native pixel size** shown in DK Remote, because a macOS “looks like”/HiDPI setting can have different physical pixels. If needed, turn off HiDPI for that virtual screen and choose a native mode.
@@ -74,7 +106,11 @@ macOS does not offer the Windows WASAPI speaker loopback used by this host. To s
 
 There is no single fixed “theoretical minimum” for an interactive stream. Capture scheduling, hardware encode and decode, network RTT/jitter, browser buffering, and display refresh each add time. Removing all buffering can cause stalls and lost frames; pushing compression harder can lower image quality. DK Remote uses native host capture, hardware H.264, no B frames, short host queues, low delay muxing, and fast WebCodecs playback where supported. **Stable quality** keeps the configured bitrate budget; **Adaptive bandwidth** can reduce it when the network cannot sustain it. For the cleanest picture, use **Sharp** in the host window and **Stable quality** in the browser.
 
-Fast playback draws decoded frames directly to a canvas, bypassing the standard video playback queue. Browsers without fast playback support use standard playback; failed or stalled fast playback reconnects using standard playback. The **Playback** control lets you choose either mode and remembers your choice. Receiver buffering hints request 0 ms for video and 20 ms for audio; the sender's default playout hint is 0–40 ms (`DK_PLAYOUT_MAX_MS` overrides it). Browsers can retain more buffering than requested. These changes preserve the resolution and encoder quality settings. If speaker audio is suspended, click the stream or a control once to enable it.
+**Fast playback** (the default) asks the browser for a zero playout delay. The browser's own WebRTC decoder shows each frame as soon as it is decoded, with no jitter smoothing, and the host encodes with its lowest-latency settings: single-pass NVENC, AMF *speed*, QSV *veryfast*. **Standard playback** lets the browser smooth up to 40 ms of network jitter (`DK_PLAYOUT_MAX_MS` overrides it) and keeps the higher-quality encoder settings. Fast playback can show small stutters on a jittery network; standard playback trades a little delay for smoothness. The **Playback** control switches modes and remembers your choice. Receiver buffering hints request 0 ms for video and 20 ms for audio. The zero-delay request is supported by Chrome and Edge; other browsers use their normal buffering.
+
+Earlier builds' fast playback decoded frames in a worker with WebCodecs. Chrome hands those frames over before checking that the frames they depend on have arrived. After packet loss, frames were decoded out of order or with gaps, which caused the corruption, freezes and fallbacks. Fast playback now uses the browser decoder, which waits for complete frames.
+
+To keep frame pacing steady at 60 FPS, the Windows host opts out of Windows' background power throttling (EcoQoS) and runs above normal priority, with 1 ms timers. It also keeps the PC from sleeping while it runs (set `DK_KEEP_AWAKE=0` to allow sleep). These changes preserve the resolution and encoder quality settings. If speaker audio is suspended, click the stream or a control once to enable it.
 
 H.264 is lossy and normally uses 4:2:0 chroma. When display sizes differ, the receiver scales the picture to fit. The default sharp budget is 14 Mbps target / 20 Mbps peak. Higher resolutions or detailed motion can benefit from more bitrate, provided the connection has room for it. Before starting the host, for example:
 
@@ -88,7 +124,23 @@ DK_BITRATE=30M DK_MAXRATE=40M ./start_mac.command  # macOS
 
 Increase both while watching **Diagnostics** for packet loss, bitrate, dropped frames, and RTT. Set `DK_FPS` no higher than the selected display's refresh rate or the receiver's display rate. For the shortest network path on a trusted LAN, start the host with `DK_BIND_HOST=0.0.0.0`. To make a LAN connection link, run `.\.venv\Scripts\python.exe -c "import remote_host; h='192.168.1.2:8765'; print('http://'+h+'/#'+remote_host.connection_code(h))"` on Windows or replace the interpreter with `./.venv/bin/python` on macOS. Replace the sample IP with the host's LAN IP. Firewall access may be needed. The cloudflared link is convenient across networks but does not guarantee a direct or low RTT media path. Browser WebCodecs and fast playback depend on browser support and secure context; compare **Playback: standard** and **Playback: fast** on the receiver.
 
-Diagnostics shows **Network RTT (ICE)** separately from **Control channel RTT**, which measures ping replies through the host application. Compare both when investigating unexpectedly high RTT, including on a home network. Fast playback's **Complete frame → canvas submit** timing excludes packet assembly and actual screen presentation, so it cannot be directly compared with standard playback's **Receive → display** timing. Diagnostics cannot directly measure capture and encode or true input-to-pixel latency; that needs an external high-speed camera or similar timing setup. The practical goal is the lowest measured latency at a resolution and bitrate the connection holds without visible quality loss or frame drops.
+Diagnostics shows **Network RTT (ICE)** separately from **Control channel RTT**, which measures ping replies through the host application. Compare both when investigating unexpectedly high RTT, including on a home network. **Receive → display** uses the browser's own timing in both playback modes, so the two modes can be compared directly. Diagnostics cannot directly measure capture and encode or true input-to-pixel latency; that needs an external high-speed camera or similar timing setup. The practical goal is the lowest measured latency at a resolution and bitrate the connection holds without visible quality loss or frame drops.
+
+### Keeping the tunnel up
+
+The host now restarts `cloudflared` when it exits, waiting 2–30 seconds between attempts. After repeated failures it switches from QUIC to HTTP/2. It also runs cloudflared with `--no-autoupdate`, because cloudflared's self-updater exits after updating and expects a service manager to restart it. Every 30 seconds the host checks its own `/health` through the tunnel and restarts a tunnel that stopped answering.
+
+A quick tunnel (`*.trycloudflare.com`) gets a new address each time it restarts, so the receiver needs the new connection blob. For an address that never changes, use a named tunnel on a domain you manage in Cloudflare:
+
+1. In the Cloudflare dashboard, **Zero Trust → Networks → Tunnels → Create a tunnel** (Cloudflared). Copy the tunnel token.
+2. Add a public hostname, for example `remote.example.com`, with service `http://127.0.0.1:8765`.
+3. Create `remote_tunnel.json` next to `remote_host.py` containing `{"token": "<tunnel token>", "hostname": "remote.example.com"}`. It is ignored by git; keep it private, because the token runs your tunnel. Alternatively set `DK_TUNNEL_TOKEN` and `DK_TUNNEL_HOSTNAME`.
+
+The connection blob then stays the same across tunnel and host restarts. `DK_TUNNEL_PROTOCOL=http2` forces HTTP/2 from the start.
+
+### Relays and your own server
+
+The tunnel carries only the one-time connection setup. Video, audio and input already travel directly between the two devices over WebRTC (peer to peer, found with STUN). Sending them through a Raspberry Pi or your own web server would add a hop, so it would not lower latency. It only helps when the two networks cannot reach each other directly, which a TURN relay would fix. Your own server is still useful as a stable tunnel hostname (above).
 
 ## Troubleshooting
 
@@ -100,6 +152,8 @@ Diagnostics shows **Network RTT (ICE)** separately from **Control channel RTT**,
 - **Mac: blank or black capture / input ignored:** Grant Screen & System Audio Recording and Accessibility in Privacy & Security to Terminal, Python, and FFmpeg as listed, then restart the host/Terminal.
 - **Encoder failed:** Check `ffmpeg -hide_banner -encoders` for `h264_nvenc`, `h264_amf`, `h264_mf`, `h264_qsv`, or `h264_videotoolbox`. Update the GPU driver or FFmpeg. The host logs each attempt and rejects software fallback.
 - **Connection fails after signaling:** Check that both devices permit WebRTC UDP and STUN. The tunnel only carries signaling; this build has no TURN relay.
+- **Physical monitors stay off:** press **Ctrl+Alt+Shift+F12**, or restart the PC; see `%ProgramData%\DKRemote\display\manager.log`.
+- **virtual-auto cannot find MTT:** check that the driver shows in Device Manager under Display adapters, and run `display_manager.py status` from this folder.
 - **Choppy video:** Check Diagnostics for lost packets, queue skips, bitrate, and decode time. Try the direct LAN path, lower `DK_BITRATE`/`DK_MAXRATE` if the network is saturated, or compare receiver playback modes. Lowering bitrate can reduce image quality.
 
 The host keeps its underlying secret in `remote_secret.txt` and UI choices, including the Windows display choice, in `remote_settings.json`. Keep the secret and every connection link private. Python packages install into `.venv` in this folder.

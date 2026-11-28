@@ -95,6 +95,7 @@ Write-Host 'Setup complete. DK Remote uses the primary Windows display by defaul
 Write-Host 'Set that display to the receiver screen pixel resolution before connecting.'
 if ($VirtualDisplay) {
     Write-Host 'For virtual capture, activate one MttVDD monitor in Virtual Driver Control and choose virtual in the host window.'
+    Write-Host 'To switch to MTT automatically while streaming, run install_display_manager.ps1 as administrator and choose virtual-auto.'
 } else {
     Write-Host 'Virtual display is optional. To install it later, rerun setup_windows.ps1 -VirtualDisplay.'
 }

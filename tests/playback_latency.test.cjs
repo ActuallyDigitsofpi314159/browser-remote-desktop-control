@@ -32,85 +32,40 @@ test('rejected modern buffer hints still allow the legacy hint', () => {
   assert.equal(context.receiverHint, 'legacy 0 ms');
 });
 
-test('fast video attaches before asynchronous offer creation can bypass encoded frames', () => {
-  const order = [], receiver = {track:{kind:'video'}};
+function connectContext(fastPreferred, onPeer) {
   class Peer {
-    addTransceiver(kind) {order.push(kind); return {receiver};}
-    createDataChannel() {return {};}
-    createOffer() {
-      assert.deepEqual(order, ['video', 'audio', 'transform']);
-      return new Promise(()=>{});
-    }
+    constructor(config) { this.config = config; this.kinds = []; onPeer(this); }
+    addTransceiver(kind, options) { this.kinds.push([kind, options.direction]); return {receiver:{}}; }
+    createDataChannel(label, options) { return {label, options}; }
+    createOffer() { return new Promise(()=>{}); }
   }
-  const context = vm.createContext({performance,RTCPeerConnection:Peer,RTCRtpScriptTransform:class{},
+  const context = vm.createContext({performance,RTCPeerConnection:Peer,
     ui:{invite:{value:'test'},network:{value:'stable'},host:{},secret:{}},
     decodeConnectionLink:()=>({host:'https://example.com',hostname:'example.com',proof:'test',link:'test'}),
     controllerScreen:()=>({width:1280,height:720}),prepareAudio(){},cleanup(){},save(){},put(){},
-    setTimeout:()=>1,gameMouse:false,soundEnabled:true,fastPreferred:true,fastBlocked:false,
-    fastSupported:()=>true,startFastPlayback:(connection,value)=>{
-      assert.ok(connection instanceof Peer);assert.equal(value,receiver);order.push('transform');return true;
-    }});
+    setTimeout:()=>1,gameMouse:false,soundEnabled:true,fastPreferred});
+  vm.runInContext(source('function playbackMode(', 'function playbackUi('), context);
   vm.runInContext(source('function connect(', 'function scheduleDisconnectedRecovery('), context);
-  context.connect(true);
+  return context;
+}
+
+test('fast playback uses the browser decoder with no encoded-frame transform', () => {
+  let peer;
+  connectContext(true, value => { peer = value; }).connect(true);
+  assert.equal(peer.dkPlayback, 'fast');
+  assert.equal('encodedInsertableStreams' in peer.config, false);
+  assert.deepEqual(peer.kinds, [['video', 'recvonly'], ['audio', 'recvonly']]);
+  assert.equal(peer.transform, undefined);
 });
 
-test('fast-renderer stalls recover, while hidden tabs and retired peers do not trigger fallback', () => {
-  const peer = {}, failures = [];
-  const context = vm.createContext({pc:peer,fastActive:true,lastFastFrameAt:1000,document:{hidden:false},
-    failFastPlayback:(connection, reason) => failures.push(reason)});
-  vm.runInContext(source('function checkFastPlayback(', 'function fastPlaybackWorker('), context);
-  assert.equal(context.checkFastPlayback(peer, 4000), false);
-  context.document.hidden = true;
-  assert.equal(context.checkFastPlayback(peer, 6000), false);
-  context.document.hidden = false;
-  assert.equal(context.checkFastPlayback({}, 6000), false);
-  assert.equal(context.checkFastPlayback(peer, 6000), true);
-  assert.deepEqual(failures, ['decoded video stopped progressing']);
+test('standard playback is recorded on the peer for the offer', () => {
+  let peer;
+  connectContext(false, value => { peer = value; }).connect(true);
+  assert.equal(peer.dkPlayback, 'standard');
 });
 
-test('fast-renderer errors switch to standard playback once, ignoring retired peers', () => {
-  const peer = {}, reconnects = [];
-  const context = vm.createContext({pc:peer,fastBlocked:false,fastFailureReason:'',
-    playbackUi:()=>{},notifyInput:()=>{},scheduleReconnect:reason=>reconnects.push(reason)});
-  vm.runInContext(source('function failFastPlayback(', 'function checkFastPlayback('), context);
-  context.failFastPlayback({}, 'retired peer');
-  assert.equal(context.fastBlocked, false);
-  context.failFastPlayback(peer, 'decoder unavailable');
-  context.failFastPlayback(peer, 'duplicate error');
-  assert.equal(context.fastBlocked, true);
-  assert.equal(context.fastFailureReason, 'decoder unavailable');
-  assert.deepEqual(reconnects, ['Switching to standard playback: decoder unavailable.']);
-});
-
-test('worker requests low-latency decoding, renders and closes decoded frames', async () => {
-  const messages = [], configurations = [], frames = [];
-  class Decoder {
-    constructor(callbacks) { this.callbacks=callbacks; this.decodeQueueSize=0; this.state='unconfigured'; }
-    static async isConfigSupported(config) { return {supported:true,config}; }
-    configure(config) { configurations.push(config); this.state='configured'; }
-    decode(chunk) {
-      const frame={timestamp:chunk.timestamp,displayWidth:1280,displayHeight:720,closed:false,close(){this.closed=true;}};
-      frames.push(frame); this.callbacks.output(frame);
-    }
-  }
-  const context = vm.createContext({self:{},performance,VideoDecoder:Decoder,
-    EncodedVideoChunk:class {constructor(options){Object.assign(this, options);}},postMessage:message=>messages.push(message)});
-  vm.runInContext(source('function fastPlaybackWorker(', 'function startFastPlayback('), context);
-  context.fastPlaybackWorker();
-  const encoded={type:'key',timestamp:0,data:Uint8Array.from([0,0,0,1,0x67,0x42,0xe0,0x1f,0,0,1,0x65]).buffer};
-  const inputs=[{done:false,value:encoded},{done:true}];
-  let draws=0;
-  const canvas = {getContext:()=>({drawImage(){draws++;}})};
-  const readable = {getReader:()=>({read:async()=>inputs.shift(),cancel:async()=>{}})};
-  context.self.onmessage({data:{type:'start',canvas,readable}});
-  await new Promise(setImmediate);
-  assert.equal(configurations[0].codec, 'avc1.42e01f');
-  assert.equal(configurations[0].optimizeForLatency, true);
-  assert.equal(configurations[0].hardwareAcceleration, 'prefer-hardware');
-  assert.equal(draws, 1);
-  assert.equal(frames[0].closed, true);
-  assert.equal(messages.some(message=>message.type==='error'), false);
-  assert.equal(messages.some(message=>message.type==='ready'), true);
+test('playback mode no longer depends on WebCodecs or encoded streams', () => {
+  assert.doesNotMatch(html, /RTCRtpScriptTransform|createEncodedStreams|VideoDecoder|encodedInsertableStreams/);
 });
 
 test('autoplay suspension is explained immediately even if resume stays pending', async () => {

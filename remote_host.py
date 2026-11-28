@@ -29,19 +29,28 @@ from aiortc.contrib.media import MediaPlayer
 from pynput.keyboard import Controller as KeyboardController, Key, KeyCode
 from pynput.mouse import Controller as MouseController, Button
 
+try:
+    import display_manager
+except ImportError:  # Older checkouts without the display manager.
+    display_manager = None
+
 HOST = "127.0.0.1"
 BIND_HOST = os.environ.get("DK_BIND_HOST", HOST)
 PORT = 8765
-BUILD_VERSION = "2026.10.24.5"
+BUILD_VERSION = "2026.11.27.1"
 IS_MAC = sys.platform == "darwin"
 FPS = int(os.environ.get("DK_FPS", "60"))
 WIDTH = 1366
 HEIGHT = 768
 # Capture the physical primary display by default. Virtual mode identifies the
 # MttVDD monitor by PnP identity; manual mode selects a DXGI adapter/output.
+# virtual-auto asks display_manager.py to turn MTT on (and the physical
+# monitors off) while a receiver is connected, and back when it leaves.
+MANAGED_DISPLAY = "virtual-auto"
+DISPLAY_CHOICES = ("primary", "virtual", MANAGED_DISPLAY, "manual")
 CAPTURE_DISPLAY = os.environ.get("DK_CAPTURE_DISPLAY", "primary").lower()
-if CAPTURE_DISPLAY not in ("primary", "virtual", "manual"):
-    raise ValueError("DK_CAPTURE_DISPLAY must be 'primary', 'virtual', or 'manual'")
+if CAPTURE_DISPLAY not in DISPLAY_CHOICES:
+    raise ValueError("DK_CAPTURE_DISPLAY must be 'primary', 'virtual', 'virtual-auto', or 'manual'")
 DISPLAY_OUTPUT_INDEX = int(os.environ.get("DK_DISPLAY_OUTPUT_INDEX", "0"))
 DISPLAY_ADAPTER_INDEX = int(os.environ.get("DK_DISPLAY_ADAPTER_INDEX", "0"))
 MAC_SCREEN_INDEX = int(os.environ.get("DK_MAC_SCREEN_INDEX", "0"))
@@ -86,6 +95,8 @@ if FPS < 1 or GOP < 1:
 BASE = Path(__file__).resolve().parent
 SECRET_FILE = BASE / "remote_secret.txt"
 SETTINGS_FILE = BASE / "remote_settings.json"
+# Optional named Cloudflare tunnel (stable address). Kept out of git.
+TUNNEL_FILE = BASE / "remote_tunnel.json"
 FFMPEG_EXE = None
 SECRET = SECRET_FILE.read_text(encoding="utf-8").strip() if SECRET_FILE.exists() else secrets.token_urlsafe(32)
 if not SECRET_FILE.exists():
@@ -97,7 +108,7 @@ try:
     if isinstance(saved_settings, dict) and isinstance(saved_settings.get("audio"), bool):
         AUDIO_ENABLED = saved_settings["audio"]
     if (not IS_MAC and "DK_CAPTURE_DISPLAY" not in os.environ and
-            isinstance(saved_settings, dict) and saved_settings.get("display") in ("primary", "virtual", "manual")):
+            isinstance(saved_settings, dict) and saved_settings.get("display") in DISPLAY_CHOICES):
         CAPTURE_DISPLAY = saved_settings["display"]
 except (OSError, ValueError, TypeError):
     pass
@@ -122,10 +133,75 @@ H264_NAL_HEADER = re.compile(rb"\x00\x00\x01(.)", re.DOTALL)
 def mark_h264_keyframe(packet):
     # With noparse, the container does not reliably mark IDRs. Detect them
     # directly so backlog recovery still skips only to a decodable frame.
+    # Stop at the first slice: P frames are recognised in a few bytes instead
+    # of a scan of the whole frame, which ran for every packet at 60 FPS.
     if LOW_DELAY_DEMUX and not packet.is_keyframe:
-        packet.is_keyframe = any((match[1][0] & 31) == 5
-                                 for match in H264_NAL_HEADER.finditer(bytes(packet)))
+        try:
+            data = memoryview(packet)
+        except TypeError:
+            data = bytes(packet)
+        for match in H264_NAL_HEADER.finditer(data):
+            nal_type = match[1][0] & 31
+            if nal_type == 5:
+                packet.is_keyframe = True
+                break
+            if nal_type == 1:
+                break
     return packet
+
+
+def tune_windows_process(handle=None):
+    """Keep Windows from treating streaming work as background work.
+
+    Windows 11 applies power throttling (EcoQoS) to processes whose window is
+    not in front: efficiency cores and coalesced timers, which show up as
+    uneven frame pacing. Opt out, and raise the priority above normal apps.
+    """
+    if os.name != "nt":
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        target = ctypes.c_void_p(handle) if handle is not None else ctypes.c_void_p(kernel32.GetCurrentProcess())
+
+        class PowerThrottling(ctypes.Structure):
+            _fields_ = [("Version", ctypes.c_ulong), ("ControlMask", ctypes.c_ulong),
+                        ("StateMask", ctypes.c_ulong)]
+
+        # EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION, with both turned off.
+        state = PowerThrottling(1, 0x1 | 0x4, 0)
+        set_information = getattr(kernel32, "SetProcessInformation", None)
+        if set_information:
+            set_information.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
+            set_information(target, 4, ctypes.byref(state), ctypes.sizeof(state))  # ProcessPowerThrottling
+        kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        kernel32.SetPriorityClass(target, 0x8000)  # ABOVE_NORMAL_PRIORITY_CLASS
+    except Exception as exc:
+        print("[latency] Could not adjust Windows scheduling:", exc)
+
+
+def tune_host_runtime():
+    # The FFmpeg reader, audio capture and network sender are separate Python
+    # threads. A 1 ms GIL switch interval lets a waiting frame through sooner
+    # than the 5 ms default.
+    sys.setswitchinterval(0.001)
+    if os.name == "nt":
+        try:
+            ctypes.windll.winmm.timeBeginPeriod(1)
+        except Exception:
+            pass
+        tune_windows_process()
+
+
+def keep_system_awake(enabled):
+    """Stop Windows from sleeping (which drops the tunnel) while hosting."""
+    if os.name != "nt" or os.environ.get("DK_KEEP_AWAKE", "1") == "0":
+        return
+    try:
+        # ES_CONTINUOUS | ES_SYSTEM_REQUIRED; the display may still turn off.
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | (0x00000001 if enabled else 0))
+    except Exception:
+        pass
 
 
 def is_admin():
@@ -165,9 +241,11 @@ def connection_code(hostname):
 
 
 def connection_link(address):
-    match = re.fullmatch(r"https://([a-z0-9-]+\.trycloudflare\.com)/?", address.lower())
+    # A quick tunnel (*.trycloudflare.com) or a named tunnel's own hostname.
+    match = re.fullmatch(r"https://((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})/?",
+                         address.lower())
     if not match:
-        raise ValueError("Expected a Cloudflare tunnel address")
+        raise ValueError("Expected an HTTPS tunnel address")
     return "https://" + match.group(1) + "/#" + connection_code(match.group(1))
 
 
@@ -178,10 +256,15 @@ def connection_blob(address):
 
 
 class LowDelayExtensions:
-    """Keep aiortc's negotiated RTP extensions and add a playout-delay hint."""
+    """Keep aiortc's negotiated RTP extensions and add a playout-delay hint.
 
-    def __init__(self, original):
+    max_ms=0 asks Chrome for zero playout delay: each frame is rendered as soon
+    as it is decoded, without jitter smoothing (fast playback).
+    """
+
+    def __init__(self, original, max_ms=PLAYOUT_MAX_MS):
         self.original = original
+        self.max_ms = max(0, min(40950, int(max_ms))) // 10 * 10
         self.extension_id = None
 
     def configure(self, parameters):
@@ -200,11 +283,11 @@ class LowDelayExtensions:
         extensions = [(ext_id, payload) for ext_id, payload in
                       unpack_header_extensions(profile, data) if ext_id != self.extension_id]
         # Twelve-bit minimum/maximum, in units of 10 ms. Minimum is zero.
-        extensions.append((self.extension_id, (PLAYOUT_MAX_MS // 10).to_bytes(3, "big")))
+        extensions.append((self.extension_id, (self.max_ms // 10).to_bytes(3, "big")))
         return pack_header_extensions(extensions)
 
 
-def install_low_delay_sender(sender):
+def install_low_delay_sender(sender, max_ms=PLAYOUT_MAX_MS):
     # aiortc does not expose this extension as a public sender option. Guard
     # the adapter so an incompatible future version keeps ordinary WebRTC.
     try:
@@ -220,7 +303,7 @@ def install_low_delay_sender(sender):
             identifier = next(i for i in range(1, 15) if i not in used)
             HEADER_EXTENSIONS["video"].append(RTCRtpHeaderExtensionParameters(
                 id=identifier, uri=PLAYOUT_URI))
-        adapter = LowDelayExtensions(original)
+        adapter = LowDelayExtensions(original, max_ms)
         setattr(sender, attribute, adapter)
         return adapter
     except (ImportError, AttributeError, RuntimeError, StopIteration) as exc:
@@ -343,9 +426,88 @@ def set_virtual_resolution(selected, requested):
                        "Check Virtual Driver Control and reconnect.")
 
 
-async def capture_for_controller(requested):
-    selected = await asyncio.to_thread(select_capture_display)
-    if not IS_MAC and CAPTURE_DISPLAY == "virtual" and not sessions and all(size % 2 == 0 for size in requested):
+class ManagedDisplay:
+    """DK Remote's lease on the shared display manager (Capture display: virtual-auto).
+
+    The first receiver turns MTT on and the physical monitors off; a few
+    seconds after the last receiver leaves they come back. If this process
+    dies, the manager notices and restores the monitors itself.
+    """
+
+    NAME = "dk-remote"
+    RELEASE_DELAY = 4.0  # Reconnects (mode changes, layout moves) keep the lease.
+
+    def __init__(self):
+        self.held = False
+        self.first = True
+        self.lock = asyncio.Lock()
+        self.release_task = None
+
+    async def acquire(self, requested):
+        if self.release_task and not self.release_task.done():
+            self.release_task.cancel()
+        self.release_task = None
+        async with self.lock:
+            if self.held:
+                return
+            if display_manager is None:
+                raise RuntimeError("display_manager.py is missing next to remote_host.py.")
+            width, height = requested
+            try:
+                reply = await asyncio.to_thread(display_manager.acquire, self.NAME, pid=os.getpid(),
+                                                width=width, height=height, fps=FPS)
+            except RuntimeError as exc:
+                raise RuntimeError("Automatic virtual display: " + str(exc)) from exc
+            self.held = True
+            self.first = bool(reply.get("first", True))
+            others = [name for name in reply.get("holders", []) if name != self.NAME]
+            print(f"[display] Streaming layout on ({reply.get('display')})" +
+                  (f"; also used by {', '.join(others)}" if others else ""))
+
+    def release_soon(self):
+        if self.held and not (self.release_task and not self.release_task.done()):
+            self.release_task = asyncio.create_task(self._release_later())
+
+    async def _release_later(self):
+        await asyncio.sleep(self.RELEASE_DELAY)
+        if not sessions:
+            await self.release()
+
+    async def release(self):
+        async with self.lock:
+            if not self.held:
+                return
+            self.held = False
+            try:
+                await asyncio.to_thread(display_manager.release, self.NAME)
+                print("[display] Last receiver left; display manager restores the monitors when no other app streams.")
+            except Exception as exc:
+                print("[display] Could not release the display lease (the manager will notice this "
+                      "process exit):", exc)
+
+
+async def select_managed_display():
+    # DXGI can lag the display switch by a moment.
+    deadline = time.monotonic() + 8
+    while True:
+        try:
+            return await asyncio.to_thread(select_capture_display)
+        except RuntimeError:
+            if time.monotonic() > deadline:
+                raise
+            await asyncio.sleep(0.25)
+
+
+async def capture_for_controller(requested, managed=None):
+    if managed is not None:
+        await managed.acquire(requested)
+        selected = await select_managed_display()
+    else:
+        selected = await asyncio.to_thread(select_capture_display)
+    # Another app (Sunshine) streaming the same virtual display keeps its mode.
+    may_change_mode = managed is None or managed.first
+    if (not IS_MAC and CAPTURE_DISPLAY in ("virtual", MANAGED_DISPLAY) and not sessions and may_change_mode
+            and all(size % 2 == 0 for size in requested)):
         try:
             target = await asyncio.to_thread(set_virtual_resolution, selected, requested)
         except RuntimeError as exc:
@@ -1115,7 +1277,7 @@ def video_settings(quality, bitrate_cap=None):
     return video
 
 
-def build_ffmpeg(selected, quality="sharp", bitrate_cap=None):
+def build_ffmpeg(selected, quality="sharp", bitrate_cap=None, fast=False):
     exe = FFMPEG_EXE or ffmpeg_path()
     video = video_settings(quality, bitrate_cap)
     encoder = selected.get("encoder", ENCODER_CANDIDATES[0] if ENCODER_CANDIDATES else "nvenc")
@@ -1146,21 +1308,23 @@ def build_ffmpeg(selected, quality="sharp", bitrate_cap=None):
             "-maxrate", video["maxrate"] if EFFECTIVE_RATE_MODE == "vbr" else video["bitrate"],
             "-bufsize", video["buffer"], "-g", str(GOP), "-bf", "0"]
     if encoder == "nvenc":
+        # Fast playback skips the quarter-resolution first pass (about 1 ms per
+        # frame) in favour of encode latency.
         command += ["-preset", "p4", "-tune", "ull", "-rc", EFFECTIVE_RATE_MODE,
                     "-rc-lookahead", "0", "-delay", "0", "-zerolatency", "1",
-                    "-forced-idr", "1", "-multipass", NVENC_MULTIPASS]
+                    "-forced-idr", "1", "-multipass", nvenc_multipass(fast)]
         if EFFECTIVE_RATE_MODE == "vbr":
             # NVENC -cq clears explicit VBV settings in FFmpeg. Keep bounded
             # VBR and use the configured initial quantizer instead.
             command += ["-init_qpI", str(video["cq"]), "-init_qpP", str(video["cq"])]
     elif encoder == "amf":
-        command += ["-usage", "lowlatency", "-quality", "quality", "-latency", "1",
+        command += ["-usage", "lowlatency", "-quality", "speed" if fast else "quality", "-latency", "1",
                     "-rc", "vbr_latency" if EFFECTIVE_RATE_MODE == "vbr" else "cbr"]
     elif encoder == "mf":
         command += ["-hw_encoding", "1", "-scenario", "display_remoting",
                     "-rate_control", "ld_vbr" if EFFECTIVE_RATE_MODE == "vbr" else "cbr"]
     elif encoder == "qsv":
-        command += ["-preset", "medium", "-low_delay_brc", "1"]
+        command += ["-preset", "veryfast" if fast else "medium", "-low_delay_brc", "1"]
     elif encoder == "videotoolbox":
         # AVFoundation captures native display pixels; VT converts to NV12 for H.264.
         # Keep the default quality priority while requesting realtime hardware encode.
@@ -1171,6 +1335,10 @@ def build_ffmpeg(selected, quality="sharp", bitrate_cap=None):
             "-omit_video_pes_length", "0" if LOW_DELAY_DEMUX else "1",
             "-muxdelay", "0", "-muxpreload", "0", "pipe:1"]
     return command
+
+
+def nvenc_multipass(fast):
+    return "disabled" if fast else NVENC_MULTIPASS
 
 
 class VideoRateController:
@@ -1262,10 +1430,12 @@ class CaptureProcess:
                 break
 
     @classmethod
-    async def open(cls, selected, quality, cap):
+    async def open(cls, selected, quality, cap, fast=False):
         flags = (subprocess.CREATE_NO_WINDOW | subprocess.ABOVE_NORMAL_PRIORITY_CLASS) if os.name == "nt" else 0
-        capture = cls(subprocess.Popen(build_ffmpeg(selected, quality, cap),
+        capture = cls(subprocess.Popen(build_ffmpeg(selected, quality, cap, fast),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, creationflags=flags))
+        if os.name == "nt":
+            tune_windows_process(int(capture.proc._handle))
         opening = asyncio.create_task(asyncio.to_thread(MediaPlayer,
             FFmpegPipe(capture.proc.stdout), format="mpegts", decode=False, options={
                 "fflags": "noparse+nofillin" if LOW_DELAY_DEMUX else "nobuffer",
@@ -1316,8 +1486,8 @@ class CaptureProcess:
 
 
 class CapturePipeline:
-    def __init__(self, selected, quality, capture, rate):
-        self.selected, self.quality = selected, quality
+    def __init__(self, selected, quality, capture, rate, fast=False):
+        self.selected, self.quality, self.fast = selected, quality, fast
         self.capture, self.rate = capture, rate
         self.track = LatestH264Track(capture.player.video)
         self.task = None
@@ -1326,7 +1496,7 @@ class CapturePipeline:
         self.retired = []
 
     @classmethod
-    async def open(cls, selected, quality, stream_mode="stable"):
+    async def open(cls, selected, quality, stream_mode="stable", fast=False):
         rate = VideoRateController(quality)
         if stream_mode == "stable":
             # Stable mode uses the full configured encoder budget. The 8 Mbps
@@ -1337,14 +1507,14 @@ class CapturePipeline:
         for encoder in ENCODER_CANDIDATES:
             candidate = dict(selected, encoder=encoder)
             try:
-                capture = await CaptureProcess.open(candidate, quality, rate.cap)
+                capture = await CaptureProcess.open(candidate, quality, rate.cap, fast)
             except Exception as exc:
                 errors.append(f"{encoder}: {exc}")
                 print(f"[capture] {encoder} unavailable: {exc}")
                 continue
             selected["encoder"] = encoder
             print(f"[capture] Using {ENCODER_NAMES[encoder]} hardware encoder")
-            return cls(selected, quality, capture, rate)
+            return cls(selected, quality, capture, rate, fast)
         raise RuntimeError("No H.264 hardware encoder started. " + "; ".join(errors))
 
     async def adapt(self):
@@ -1355,7 +1525,7 @@ class CapturePipeline:
                 continue
             replacement = None
             try:
-                replacement = await CaptureProcess.open(self.selected, self.quality, cap)
+                replacement = await CaptureProcess.open(self.selected, self.quality, cap, self.fast)
                 first = await asyncio.wait_for(replacement.player.video.recv(), timeout=3)
                 if not mark_h264_keyframe(first).is_keyframe:
                     raise RuntimeError("New capture did not start with an IDR")
@@ -1524,13 +1694,14 @@ def _handle_control_message(channel, raw, track=None, selected=None, audio=None,
                                      "hostPacketRate": track.sent_rate() if track else None,
                                      "gop": GOP, "vbvBuffer": video["buffer"],
                                      "encoder": selected.get("encoder") if selected else None,
-                                     "multipass": NVENC_MULTIPASS if selected and selected.get("encoder") == "nvenc" else None,
+                                     "multipass": nvenc_multipass(bool(pipeline and pipeline.fast)) if selected and selected.get("encoder") == "nvenc" else None,
+                                     "playback": "fast" if pipeline and pipeline.fast else "standard",
                                      "rateMode": EFFECTIVE_RATE_MODE, "maxrate": video["maxrate"],
                                      "streamMode": "adaptive" if pipeline and pipeline.task is not None else "stable",
                                      "rateNote": pipeline.rate.reason if pipeline else "Fixed bitrate",
                                      "rateChanges": pipeline.restarts if pipeline else 0,
                                      "inputAdmin": is_admin(), "mouseState": host_mouse_state(selected),
-                                     "playoutMaxMs": PLAYOUT_MAX_MS if playout and playout.extension_id else None,
+                                     "playoutMaxMs": playout.max_ms if playout and playout.extension_id else None,
                                      "videoProfile": "baseline",
                                      "displayName": selected["name"] if selected else None,
                                      "displayOutputIndex": selected["output"] if selected else None}))
@@ -1612,7 +1783,8 @@ async def health(_request):
         display = {"name": selected["name"], "adapter": selected["adapter"],
                    "output": selected["output"], "bounds": selected["bounds"]}
     except Exception as exc:
-        display = {"error": str(exc)}
+        display = ({"managed": "The MTT virtual display turns on when a receiver connects."}
+                   if CAPTURE_DISPLAY == MANAGED_DISPLAY else {"error": str(exc)})
     return web.json_response({"ok": True, "name": "DK Remote WebRTC Low Latency",
                               "hostBuild": BUILD_VERSION,
                               "fps": FPS, "width": width, "height": height,
@@ -1672,6 +1844,10 @@ async def offer(request):
         stream_mode = params.get("streamMode", "stable")
         if stream_mode not in ("stable", "adaptive"):
             raise ValueError("Streaming mode must be stable or adaptive")
+        # Older receivers do not send it; their standard playback stays as it was.
+        playback = params.get("playback", "standard")
+        if playback not in ("fast", "standard"):
+            raise ValueError("Playback must be fast or standard")
         client_id = params.get("clientId")
         if client_id is not None and (not isinstance(client_id, str) or
                                       not re.fullmatch(r"[A-Za-z0-9_-]{8,80}", client_id)):
@@ -1681,11 +1857,18 @@ async def offer(request):
 
     async with request.app["offer_lock"]:
         return await create_session(request, params, remote_offer, requested_resolution,
-                                    quality, network_mode, client_id, stream_mode)
+                                    quality, network_mode, client_id, stream_mode, playback)
 
 
 async def create_session(request, params, remote_offer, requested_resolution,
-                         quality, network_mode, client_id, stream_mode="stable"):
+                         quality, network_mode, client_id, stream_mode="stable", playback="standard"):
+    fast = playback == "fast"
+    managed = request.app["managed_display"] if CAPTURE_DISPLAY == MANAGED_DISPLAY and not IS_MAC else None
+
+    def release_if_idle():
+        if managed and not sessions:
+            managed.release_soon()
+
     try:
         # A resumed tab gets a fresh peer, while its old ICE transport may
         # still claim to be connected. Retire that tab's previous capture now.
@@ -1693,12 +1876,13 @@ async def create_session(request, params, remote_offer, requested_resolution,
             if client_id and session.get("client_id") == client_id and session.get("cleanup"):
                 await session["cleanup"]()
         async with request.app["display_config_lock"]:
-            selected = await capture_for_controller(requested_resolution)
+            selected = await capture_for_controller(requested_resolution, managed)
         if params.get("screen") is None:
             selected["resolutionNote"] = "This HTML client did not report its screen size. Close the old client/about:blank tab and open the updated HTML."
             print("[client] Older HTML connected without screen resolution; using the compatibility resolution.")
     except Exception as exc:
         print("[capture]", exc)
+        release_if_idle()
         return web.json_response({"error": str(exc)}, status=503)
     print(f'[capture] {selected["name"]} ({selected["identity"]}) '
           f'=> {"AVFoundation screen" if IS_MAC else "DXGI adapter/output"} {selected["output"]}')
@@ -1708,11 +1892,12 @@ async def create_session(request, params, remote_offer, requested_resolution,
     pcs.add(pc)
     session_id = secrets.token_hex(8)
     try:
-        pipeline = await CapturePipeline.open(selected, quality, stream_mode)
+        pipeline = await CapturePipeline.open(selected, quality, stream_mode, fast)
         live_track = pipeline.track
         sender = pc.addTrack(live_track)
         force_h264(pc, sender)
-        playout = install_low_delay_sender(sender)
+        playout = install_low_delay_sender(sender, 0 if fast else PLAYOUT_MAX_MS)
+        print(f"[latency] {playback.capitalize()} playback: playout hint 0-{0 if fast else PLAYOUT_MAX_MS} ms")
         install_bandwidth_feedback(sender, pipeline.rate)
         retain_retransmissions()
         if stream_mode == "adaptive":
@@ -1723,6 +1908,7 @@ async def create_session(request, params, remote_offer, requested_resolution,
             await pipeline.close()
         await pc.close()
         pcs.discard(pc)
+        release_if_idle()
         print("[capture] Could not open FFmpeg video stream:", repr(exc))
         return web.json_response({
             "error": "Capture startup failed: " + str(exc)[:500] +
@@ -1774,9 +1960,10 @@ async def create_session(request, params, remote_offer, requested_resolution,
                                          "hostPacketRate": live_track.sent_rate(),
                                          "gop": GOP, "vbvBuffer": video["buffer"],
                                          "encoder": selected.get("encoder"),
-                                         "multipass": NVENC_MULTIPASS if selected.get("encoder") == "nvenc" else None,
+                                         "multipass": nvenc_multipass(pipeline.fast) if selected.get("encoder") == "nvenc" else None,
+                                         "playback": "fast" if pipeline.fast else "standard",
                                          "inputAdmin": is_admin(), "mouseState": host_mouse_state(selected),
-                                         "playoutMaxMs": PLAYOUT_MAX_MS if playout and playout.extension_id else None,
+                                         "playoutMaxMs": playout.max_ms if playout and playout.extension_id else None,
                                          "videoProfile": "baseline",
                                          "rateMode": EFFECTIVE_RATE_MODE, "maxrate": video["maxrate"],
                                          "streamMode": "adaptive" if pipeline.task is not None else "stable",
@@ -1813,6 +2000,7 @@ async def create_session(request, params, remote_offer, requested_resolution,
         try: await pc.close()
         except Exception: pass
         pcs.discard(pc)
+        release_if_idle()
 
     sessions[session_id]["cleanup"] = cleanup
 
@@ -1897,18 +2085,71 @@ async def on_shutdown(_app):
     await asyncio.gather(*(pc.close() for pc in list(pcs)), return_exceptions=True)
     pcs.clear()
     sessions.clear()
+    managed = _app.get("managed_display")
+    if managed:
+        if managed.release_task and not managed.release_task.done():
+            managed.release_task.cancel()
+        await managed.release()
 
 
 def make_app():
     app = web.Application(middlewares=[cors_middleware], client_max_size=4 * 1024 * 1024)
     app["display_config_lock"] = asyncio.Lock()
     app["offer_lock"] = asyncio.Lock()
+    app["managed_display"] = ManagedDisplay()
     app.router.add_get("/", client_page)
     app.router.add_get("/health", health)
     app.router.add_post("/offer", offer)
     app.router.add_options("/offer", offer)
     app.on_shutdown.append(on_shutdown)
     return app
+
+
+def load_tunnel_config():
+    """A named Cloudflare tunnel keeps one address across restarts.
+
+    Set DK_TUNNEL_TOKEN and DK_TUNNEL_HOSTNAME, or put {"token": ...,
+    "hostname": ...} in remote_tunnel.json. Without them a quick tunnel is used,
+    whose address (and connection blob) changes each time it restarts.
+    """
+    token = os.environ.get("DK_TUNNEL_TOKEN", "").strip()
+    hostname = os.environ.get("DK_TUNNEL_HOSTNAME", "").strip().lower()
+    try:
+        saved = json.loads(TUNNEL_FILE.read_text(encoding="utf-8"))
+        if isinstance(saved, dict):
+            token = token or str(saved.get("token", "")).strip()
+            hostname = hostname or str(saved.get("hostname", "")).strip().lower()
+    except (OSError, ValueError):
+        pass
+    if not token:
+        return None
+    if not hostname:
+        raise ValueError("A named tunnel token needs its public hostname (DK_TUNNEL_HOSTNAME).")
+    connection_link("https://" + hostname)  # Validates the hostname.
+    return {"token": token, "hostname": hostname}
+
+
+def cloudflared_path():
+    exe = shutil.which("cloudflared")
+    if not exe and os.name == "nt":
+        for variable in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+            folder = os.environ.get(variable)
+            if folder:
+                candidate = Path(folder) / "cloudflared" / "cloudflared.exe"
+                if candidate.is_file():
+                    return str(candidate)
+    return exe
+
+
+def tunnel_command(exe, named, protocol):
+    # --no-autoupdate: cloudflared's updater replaces itself and exits,
+    # expecting a service manager to restart it, which ended the tunnel.
+    command = [exe, "tunnel", "--no-autoupdate", "--protocol", protocol]
+    return command + ["run"] if named else command + ["--url", f"http://{HOST}:{PORT}"]
+
+
+def tunnel_retry_delay(restarts):
+    return min(30, 2 ** max(1, min(restarts, 5)))
 
 
 def desktop_gui():
@@ -1996,7 +2237,7 @@ def desktop_gui():
         display_choice = tk.StringVar(value=CAPTURE_DISPLAY)
         ttk.Label(options, text="Capture display").grid(row=2, column=0, sticky="w")
         display_picker = ttk.Combobox(options, textvariable=display_choice,
-                                      values=("primary", "virtual", "manual"), state="readonly", width=15)
+                                      values=DISPLAY_CHOICES, state="readonly", width=15)
         display_picker.grid(row=2, column=1, sticky="w")
 
     ttk.Label(root, text="Connection blob — copy this one value", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(9, 2))
@@ -2017,12 +2258,36 @@ def desktop_gui():
     ttk.Button(buttons, text="Copy connection blob", command=copy_link).pack(side="left", padx=(0, 8))
     ttk.Label(root, text="Open the HTML receiver and paste this blob into its terminal.\nFor a latency estimate, enter: es <blob>\nHold Alt for half a second during streaming for the menu.", wraplength=490).pack(anchor="w", pady=(2, 14))
 
+    def check_managed_display():
+        """virtual-auto: MTT is normally off, so report the display manager instead."""
+        try:
+            chosen = select_capture_display()
+            display.set(f'Virtual (automatic): {chosen["name"]}  •  {chosen["width"]}×{chosen["height"]}  •  streaming layout on')
+            return True
+        except Exception:
+            pass
+        if display_manager is None:
+            display.set("Virtual (automatic): display_manager.py is missing next to remote_host.py.")
+            return False
+        try:
+            info = display_manager.request("ping", timeout=2, start=False)
+            holders = ", ".join(info.get("holders") or []) or "nobody"
+            display.set("Virtual (automatic): MTT turns on when a receiver connects and the physical "
+                        f"monitors return when the last stream ends. Streaming now: {holders}.")
+        except Exception:
+            display_manager.start_manager()
+            display.set("Virtual (automatic): starting the display manager… If this stays, run "
+                        "install_display_manager.ps1 as administrator.")
+        return True
+
     def check_display():
         try:
             if IS_MAC:
                 globals()["MAC_SCREEN_INDEX"] = screen_choice.get()
             else:
                 globals()["CAPTURE_DISPLAY"] = display_choice.get()
+            if not IS_MAC and CAPTURE_DISPLAY == MANAGED_DISPLAY:
+                return check_managed_display()
             chosen = select_capture_display()
             if IS_MAC:
                 display.set(f'Mac display: {chosen["name"]}  •  {chosen["width"]}×{chosen["height"]} native pixels')
@@ -2064,6 +2329,16 @@ def desktop_gui():
             server_loop = None
             events.put(("stopped", None))
 
+    try:
+        named_tunnel = load_tunnel_config()
+    except ValueError as exc:
+        named_tunnel = None
+        print("[tunnel]", exc, "Using a quick tunnel.")
+    tunnel_state = {"restarts": 0, "since": 0.0, "url": None, "failures": 0,
+                    "protocol": os.environ.get("DK_TUNNEL_PROTOCOL", "auto").lower()}
+    if tunnel_state["protocol"] not in ("auto", "quic", "http2"):
+        tunnel_state["protocol"] = "auto"
+
     def tunnel_reader(process):
         last_error = ""
         try:
@@ -2071,6 +2346,8 @@ def desktop_gui():
                 message = line.decode(errors="replace").rstrip()
                 print("[cloudflared]", message)
                 address = quick_tunnel_url(message)
+                if named_tunnel and "Registered tunnel connection" in message:
+                    address = "https://" + named_tunnel["hostname"]
                 if address:
                     events.put(("url", (process, address)))
                 if " ERR " in message or "failed to " in message.lower():
@@ -2085,27 +2362,63 @@ def desktop_gui():
 
     def start_tunnel():
         nonlocal tunnel
-        exe = shutil.which("cloudflared")
-        if not exe and os.name == "nt":
-            for variable in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
-                folder = os.environ.get(variable)
-                if folder:
-                    candidate = Path(folder) / "cloudflared" / "cloudflared.exe"
-                    if candidate.is_file():
-                        exe = str(candidate)
-                        break
+        exe = cloudflared_path()
         if not exe:
             status.set("Host ready, but cloudflared was not found. Run the setup script, then restart DK Remote.")
             return
         try:
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-            tunnel = subprocess.Popen([exe, "tunnel", "--url", f"http://{HOST}:{PORT}"],
+            environment = dict(os.environ)
+            if named_tunnel:
+                environment["TUNNEL_TOKEN"] = named_tunnel["token"]  # Not on the command line.
+            tunnel = subprocess.Popen(tunnel_command(exe, bool(named_tunnel), tunnel_state["protocol"]),
                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                      creationflags=flags)
+                                      creationflags=flags, env=environment)
+            tunnel_state.update(since=time.monotonic(), url=None, failures=0)
             threading.Thread(target=tunnel_reader, args=(tunnel,), daemon=True).start()
             status.set("Host ready; waiting for Cloudflare tunnel address…")
         except Exception as exc:
             status.set("Host ready, but cloudflared could not start: " + str(exc))
+
+    def restart_tunnel(detail):
+        """cloudflared exits on edge or network trouble. Start it again with backoff."""
+        if time.monotonic() - tunnel_state["since"] > 120:
+            tunnel_state["restarts"] = 0  # It had been working; retry promptly.
+        tunnel_state["restarts"] += 1
+        if tunnel_state["restarts"] >= 2 and tunnel_state["protocol"] == "auto":
+            # QUIC (UDP 7844) is the usual casualty of flaky networks.
+            tunnel_state["protocol"] = "http2"
+        delay = tunnel_retry_delay(tunnel_state["restarts"])
+        if not named_tunnel:
+            url.set("Tunnel restarting; a new connection blob will appear")
+        status.set(f"{detail} Restarting the tunnel in {delay} s ({tunnel_state['protocol']}).")
+
+        def again():
+            if running and (tunnel is None or tunnel.poll() is not None):
+                start_tunnel()
+        root.after(delay * 1000, again)
+
+    def watch_tunnel():
+        # A tunnel can stay running while Cloudflare no longer routes to it.
+        import urllib.request
+        while not closing:
+            time.sleep(30)
+            process, address = tunnel, tunnel_state["url"]
+            if (not running or process is None or process.poll() is not None or not address
+                    or time.monotonic() - tunnel_state["since"] < 45):
+                continue
+            try:
+                probe = urllib.request.Request(address + "/health", headers={"User-Agent": "DK-Remote-health"})
+                with urllib.request.urlopen(probe, timeout=10) as response:
+                    healthy = response.status == 200
+            except Exception:
+                healthy = False
+            tunnel_state["failures"] = 0 if healthy else tunnel_state["failures"] + 1
+            if tunnel_state["failures"] >= 3:
+                tunnel_state["failures"] = 0
+                events.put(("tunnel_stale", process))
+
+    threading.Thread(target=watch_tunnel, name="DK tunnel watchdog", daemon=True).start()
 
     def start():
         nonlocal worker, running, closing
@@ -2115,7 +2428,12 @@ def desktop_gui():
         globals()["QUALITY_MODE"] = quality.get()
         globals()["AUDIO_ENABLED"] = audio.get()
         try:
-            settings = {"quality": quality.get(), "audio": audio.get()}
+            try:
+                settings = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+                settings = settings if isinstance(settings, dict) else {}
+            except (OSError, ValueError):
+                settings = {}
+            settings.update({"quality": quality.get(), "audio": audio.get()})
             if not IS_MAC:
                 settings["display"] = display_choice.get()
             SETTINGS_FILE.write_text(json.dumps(settings), encoding="utf-8")
@@ -2125,6 +2443,7 @@ def desktop_gui():
             status.set("Selected display is unavailable. See the display status above.")
             return
         running = True
+        keep_system_awake(True)
         preset.configure(state="disabled")
         audio_box.configure(state="disabled")
         if IS_MAC:
@@ -2145,6 +2464,7 @@ def desktop_gui():
         if server_loop and server_stop and server_loop.is_running():
             server_loop.call_soon_threadsafe(server_stop.set)
         running = False
+        keep_system_awake(False)
         start_button.configure(state="disabled", text="Stopping…")
         status.set("Stopping…")
         url.set("Host stopped")
@@ -2172,11 +2492,17 @@ def desktop_gui():
                 elif server_loop and server_stop:
                     server_loop.call_soon_threadsafe(server_stop.set)
             elif kind == "url" and running and value[0] is tunnel:
+                changed = tunnel_state["url"] is None
+                tunnel_state["url"] = value[1].rstrip("/")
                 url.set(connection_blob(value[1]))
-                status.set("Ready. Copy the connection blob to the receiving device.")
+                if changed:
+                    status.set("Ready. Copy the connection blob to the receiving device." +
+                               (" This address stays the same across restarts." if named_tunnel else ""))
             elif kind == "tunnel_error" and running and value[0] is tunnel:
-                url.set("Tunnel unavailable")
-                status.set(value[1])
+                restart_tunnel(value[1])
+            elif kind == "tunnel_stale" and running and value is tunnel and tunnel.poll() is None:
+                print("[tunnel] Tunnel stopped answering /health; restarting cloudflared.")
+                tunnel.terminate()
             elif kind == "error" and running:
                 status.set(value)
             elif kind == "stopped":
@@ -2261,16 +2587,17 @@ def main():
             return
         raise
     FFMPEG_EXE = exe
+    tune_host_runtime()
     print("\n============================================================")
     print(" DK REMOTE - WEBRTC + HARDWARE H.264")
     print(f" Build            : {BUILD_VERSION}")
     print("============================================================")
     print(f" Signaling server : http://{BIND_HOST}:{PORT}")
     print(f" Capture          : {'AVFoundation' if IS_MAC else 'DXGI Desktop Duplication'} / {FPS} FPS")
-    print(f" Display          : {f'Mac screen {MAC_SCREEN_INDEX}' if IS_MAC else 'Windows primary display' if CAPTURE_DISPLAY == 'primary' else 'auto MttVDD virtual monitor' if CAPTURE_DISPLAY == 'virtual' else f'manual DXGI adapter={DISPLAY_ADAPTER_INDEX} output={DISPLAY_OUTPUT_INDEX}'}")
+    print(f" Display          : {f'Mac screen {MAC_SCREEN_INDEX}' if IS_MAC else 'Windows primary display' if CAPTURE_DISPLAY == 'primary' else 'auto MttVDD virtual monitor' if CAPTURE_DISPLAY == 'virtual' else 'MTT on while streaming, physical monitors restored after (display manager)' if CAPTURE_DISPLAY == MANAGED_DISPLAY else f'manual DXGI adapter={DISPLAY_ADAPTER_INDEX} output={DISPLAY_OUTPUT_INDEX}'}")
     print(f" Target           : native host pixels @ {FPS} FPS; receiver fits mismatches")
     print(f" Frame path       : {'native pixels to VideoToolbox' if IS_MAC else 'D3D11 direct (no scaler)' if CAPTURE_MODE == 'direct' else 'CPU pixel-format conversion (no scaler)'}")
-    if not IS_MAC and CAPTURE_DISPLAY == "virtual":
+    if not IS_MAC and CAPTURE_DISPLAY in ("virtual", MANAGED_DISPLAY):
         print(" Virtual mode     : Windows resolution is chosen automatically when a controller connects.")
     if IS_MAC:
         print(" Mac display      : matching the receiver pixels is optional but sharper.")
@@ -2278,7 +2605,7 @@ def main():
     print(f" Encoder options  : {', '.join(ENCODER_CANDIDATES)} / {EFFECTIVE_RATE_MODE} / "
           f"{video['bitrate']} target / {video['maxrate'] if EFFECTIVE_RATE_MODE == 'vbr' else video['bitrate']} ceiling / "
           f"{video['buffer']} VBV / {GOP}-frame GOP")
-    print(f" Playout hint     : 0-{PLAYOUT_MAX_MS} ms (browser best effort)")
+    print(f" Playout hint     : fast 0 ms / standard 0-{PLAYOUT_MAX_MS} ms (browser best effort)")
     print(f" Video pipe       : {'complete frames / no parser lookahead' if LOW_DELAY_DEMUX else 'legacy H.264 parser'}")
     print(f" Input permission : {'Accessibility in macOS System Settings' if IS_MAC else 'administrator' if is_admin() else 'standard user; use Restart as administrator for Task Manager'}")
     print(" Connection blob : appears in the host window when the tunnel is ready")

@@ -26,10 +26,20 @@ test('offers preserve default stream settings and authentication', async () => {
     assert.equal(body.streamMode, 'stable');
     assert.equal(body.networkMode, 'auto');
     assert.deepEqual(body.screen, {width:1280, height:720});
+    assert.equal(body.playback, 'fast');
     return Response.json({sdp:'answer-sdp',type:'answer'});
   });
   assert.equal((await client.offer()).sdp, 'answer-sdp');
   assert.equal(client.context.signalingAbort, null);
+});
+
+test('standard playback is sent when the receiver chose it', async () => {
+  const client = signaling(async (url, options) => {
+    assert.equal(JSON.parse(options.body).playback, 'standard');
+    return Response.json({sdp:'answer-sdp',type:'answer'});
+  });
+  await client.context.postOffer('https://example.com', 'test-proof',
+    {localDescription: {sdp: 'test-sdp', type: 'offer'}, dkPlayback: 'standard'}, {width: 1280, height: 720});
 });
 
 test('rejected proofs and invalid offers give actionable errors', async () => {
