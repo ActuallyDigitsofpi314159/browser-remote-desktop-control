@@ -12,7 +12,8 @@
 # address is not touched.
 #
 # The domain comes from the DASH Parkour setup. Without that setup, choose the
-# address yourself: DK_REMOTE_HOSTNAME=remote.example.com (and DK_REMOTE_TUNNEL=name).
+# address yourself (note the variable goes after the pipe):
+#   curl -fsSL .../setup_remote_tunnel.sh | DK_REMOTE_HOSTNAME=remote.example.com bash
 
 set -euo pipefail
 
@@ -31,16 +32,17 @@ if ! command -v cloudflared >/dev/null 2>&1; then
 fi
 
 # The DASH Parkour setup records the domain and the party server's address.
+# /etc/dash-party is readable only by root, so this may ask for the Pi password.
 setup_value() {
   local conf=/etc/dash-party/setup.conf
   if [ -r "$conf" ]; then grep -E "^$1=" "$conf" | cut -d= -f2- || true
-  else sudo -n grep -sE "^$1=" "$conf" 2>/dev/null | cut -d= -f2- || true; fi
+  elif sudo test -e "$conf" </dev/tty 2>/dev/null; then sudo grep -E "^$1=" "$conf" </dev/tty | cut -d= -f2- || true; fi
 }
 DOMAIN="$(setup_value DOMAIN)"
 PARTY_HOST="$(setup_value PARTY_HOST)"
 HOSTNAME_WANTED="${DK_REMOTE_HOSTNAME:-${DOMAIN:+remote.$DOMAIN}}"
 if [ -z "$HOSTNAME_WANTED" ]; then
-  bad "No domain found. Run with DK_REMOTE_HOSTNAME=remote.yourdomain.com (a domain on your Cloudflare account)."
+  bad "No domain found. Run it as: curl -fsSL <script URL> | DK_REMOTE_HOSTNAME=remote.yourdomain.com bash"
   exit 1
 fi
 echo "DK Remote tunnel setup for $HOSTNAME_WANTED"
@@ -57,7 +59,7 @@ for candidate in "${TUNNEL_ORIGIN_CERT:-}" "$HOME/.cloudflared/cert.pem"; do
   [ -n "$candidate" ] && [ -r "$candidate" ] && { CERT="$candidate"; break; }
 done
 if [ -z "$CERT" ]; then
-  SETUP_USER="$(sudo -n grep -sE '^SETUP_USER=' /etc/dash-party/setup.conf 2>/dev/null | cut -d= -f2- || true)"
+  SETUP_USER="$(setup_value SETUP_USER)"
   OTHER_HOME="$(getent passwd "${SETUP_USER:-}" 2>/dev/null | cut -d: -f6 || true)"
   if [ -n "$OTHER_HOME" ] && sudo -n test -r "$OTHER_HOME/.cloudflared/cert.pem" 2>/dev/null; then
     TMP_CERT="$(mktemp)"; chmod 600 "$TMP_CERT"
