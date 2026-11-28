@@ -130,7 +130,17 @@ Diagnostics shows **Network RTT (ICE)** separately from **Control channel RTT**,
 
 The host now restarts `cloudflared` when it exits, waiting 2–30 seconds between attempts. After repeated failures it switches from QUIC to HTTP/2. It also runs cloudflared with `--no-autoupdate`, because cloudflared's self-updater exits after updating and expects a service manager to restart it. Every 30 seconds the host checks its own `/health` through the tunnel and restarts a tunnel that stopped answering.
 
-A quick tunnel (`*.trycloudflare.com`) gets a new address each time it restarts, so the receiver needs the new connection blob. For an address that never changes, use a named tunnel on a domain you manage in Cloudflare:
+A quick tunnel (`*.trycloudflare.com`) gets a new address each time it restarts, so the receiver needs the new connection blob. For an address that never changes, use a named tunnel on a domain you manage in Cloudflare.
+
+**With the DASH Parkour Pi** (already logged in to Cloudflare), run this once on the Pi:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ActuallyDigitsofpi314159/browser-remote-desktop-control/main/setup_remote_tunnel.sh | bash
+```
+
+It creates the tunnel `dk-remote`, points `remote.digitsandkineto.com` at it, and leaves the party server alone. It finishes by printing one PowerShell line; paste that in the DK Remote folder on the PC and restart DK Remote. The tunnel runs from the PC, and the Pi only did the setup. Set `DK_REMOTE_HOSTNAME` before running it to use a different address.
+
+**By hand, in the Cloudflare dashboard:**
 
 1. In the Cloudflare dashboard, **Zero Trust → Networks → Tunnels → Create a tunnel** (Cloudflared). Copy the tunnel token.
 2. Add a public hostname, for example `remote.example.com`, with service `http://127.0.0.1:8765`.

@@ -2144,8 +2144,9 @@ def cloudflared_path():
 def tunnel_command(exe, named, protocol):
     # --no-autoupdate: cloudflared's updater replaces itself and exits,
     # expecting a service manager to restart it, which ended the tunnel.
-    command = [exe, "tunnel", "--no-autoupdate", "--protocol", protocol]
-    return command + ["run"] if named else command + ["--url", f"http://{HOST}:{PORT}"]
+    # --url also routes a named tunnel that was created without a config file.
+    command = [exe, "tunnel", "--no-autoupdate", "--protocol", protocol, "--url", f"http://{HOST}:{PORT}"]
+    return command + ["run"] if named else command
 
 
 def tunnel_retry_delay(restarts):

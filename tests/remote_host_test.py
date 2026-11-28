@@ -130,7 +130,7 @@ class Tunnel(unittest.TestCase):
         self.assertEqual(quick[:5], ["cloudflared", "tunnel", "--no-autoupdate", "--protocol", "auto"])
         self.assertEqual(quick[-2:], ["--url", f"http://{rh.HOST}:{rh.PORT}"])
         named = rh.tunnel_command("cloudflared", True, "http2")
-        self.assertEqual(named[-1], "run")
+        self.assertEqual(named[-3:], ["--url", f"http://{rh.HOST}:{rh.PORT}", "run"])
         self.assertFalse(any("token" in part.lower() for part in named))
 
     def test_restart_backoff_is_capped(self):
