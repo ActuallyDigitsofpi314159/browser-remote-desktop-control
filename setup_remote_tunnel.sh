@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
-# DK Remote: create a permanent Cloudflare tunnel address for the Windows host,
-# using the Cloudflare login the Pi already has from the DASH Parkour setup.
+# Optional upgrade for DK Remote: a permanent Cloudflare tunnel address for the
+# Windows host. Without it DK Remote uses a free quick tunnel and needs no setup.
 #
+# For a Pi that already has a Cloudflare login from the DASH Parkour setup.
 # Run once on the Pi (no questions asked; safe to run again):
 #   curl -fsSL https://raw.githubusercontent.com/ActuallyDigitsofpi314159/browser-remote-desktop-control/main/setup_remote_tunnel.sh | bash
 #
-# It creates the tunnel "dk-remote", points remote.digitsandkineto.com at it,
-# and prints one line to paste into PowerShell in the DK Remote folder on the
-# PC. The tunnel then runs from the PC; nothing new runs on the Pi.
-# The party server (party.digitsandkineto.com) is not touched.
+# It creates the tunnel "dk-remote", points remote.<your domain> at it, and
+# prints a command for PowerShell in the DK Remote folder on the PC. The tunnel
+# then runs from the PC; nothing new runs on the Pi. The party server's
+# address is not touched.
 #
-# Optional: DK_REMOTE_HOSTNAME=remote.example.com DK_REMOTE_TUNNEL=name
+# The domain comes from the DASH Parkour setup. Without that setup, choose the
+# address yourself: DK_REMOTE_HOSTNAME=remote.example.com (and DK_REMOTE_TUNNEL=name).
 
 set -euo pipefail
 
-HOSTNAME_WANTED="${DK_REMOTE_HOSTNAME:-remote.digitsandkineto.com}"
 TUNNEL="${DK_REMOTE_TUNNEL:-dk-remote}"
 TMP_CERT=""
 
@@ -24,21 +25,28 @@ bad()  { printf '  \033[31m✗\033[0m %s\n' "$*" >&2; }
 cleanup() { [ -n "$TMP_CERT" ] && rm -f "$TMP_CERT"; }
 trap cleanup EXIT
 
-echo "DK Remote tunnel setup for $HOSTNAME_WANTED"
-
 if ! command -v cloudflared >/dev/null 2>&1; then
   bad "cloudflared is not installed. Run the DASH Parkour setup on this Pi first."
   exit 1
 fi
 
-# Never take over the party server's address.
-PARTY_HOST=""
-if [ -r /etc/dash-party/setup.conf ]; then
-  PARTY_HOST="$(grep -E '^PARTY_HOST=' /etc/dash-party/setup.conf | cut -d= -f2- || true)"
-elif sudo -n test -r /etc/dash-party/setup.conf 2>/dev/null; then
-  PARTY_HOST="$(sudo -n grep -E '^PARTY_HOST=' /etc/dash-party/setup.conf | cut -d= -f2- || true)"
+# The DASH Parkour setup records the domain and the party server's address.
+setup_value() {
+  local conf=/etc/dash-party/setup.conf
+  if [ -r "$conf" ]; then grep -E "^$1=" "$conf" | cut -d= -f2- || true
+  else sudo -n grep -sE "^$1=" "$conf" 2>/dev/null | cut -d= -f2- || true; fi
+}
+DOMAIN="$(setup_value DOMAIN)"
+PARTY_HOST="$(setup_value PARTY_HOST)"
+HOSTNAME_WANTED="${DK_REMOTE_HOSTNAME:-${DOMAIN:+remote.$DOMAIN}}"
+if [ -z "$HOSTNAME_WANTED" ]; then
+  bad "No domain found. Run with DK_REMOTE_HOSTNAME=remote.yourdomain.com (a domain on your Cloudflare account)."
+  exit 1
 fi
-if [ "$HOSTNAME_WANTED" = "${PARTY_HOST:-party.digitsandkineto.com}" ]; then
+echo "DK Remote tunnel setup for $HOSTNAME_WANTED"
+
+# Never take over the party server's address.
+if [ -n "$PARTY_HOST" ] && [ "$HOSTNAME_WANTED" = "$PARTY_HOST" ]; then
   bad "$HOSTNAME_WANTED is the DASH Parkour party server. Choose another DK_REMOTE_HOSTNAME."
   exit 1
 fi
@@ -101,10 +109,15 @@ ok "Tunnel token ready"
 
 cat <<EOF
 
-Done on the Pi. On the Windows PC, open PowerShell in the DK Remote folder and paste:
+Done on the Pi. On the Windows PC, open PowerShell in the DK Remote folder and
+run this. It asks for the Pi's password once and copies the token over SSH:
+
+  \$t = ssh $(whoami)@$(hostname -s).local cloudflared tunnel token $TUNNEL; Set-Content .\\remote_tunnel.json -Encoding ascii -Value ('{"token":"' + ((\$t -join '') -replace '\\s','') + '","hostname":"$HOSTNAME_WANTED"}')
+
+Or paste the token yourself:
 
   Set-Content -Path .\\remote_tunnel.json -Encoding ascii -Value '{"token":"$TOKEN","hostname":"$HOSTNAME_WANTED"}'
 
 Then restart DK Remote. Its connection blob will stay the same from now on
-(https://$HOSTNAME_WANTED). Keep that line private: the token runs the tunnel.
+(https://$HOSTNAME_WANTED). Keep the token private: it runs the tunnel.
 EOF

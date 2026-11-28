@@ -130,15 +130,15 @@ Diagnostics shows **Network RTT (ICE)** separately from **Control channel RTT**,
 
 The host now restarts `cloudflared` when it exits, waiting 2–30 seconds between attempts. After repeated failures it switches from QUIC to HTTP/2. It also runs cloudflared with `--no-autoupdate`, because cloudflared's self-updater exits after updating and expects a service manager to restart it. Every 30 seconds the host checks its own `/health` through the tunnel and restarts a tunnel that stopped answering.
 
-A quick tunnel (`*.trycloudflare.com`) gets a new address each time it restarts, so the receiver needs the new connection blob. For an address that never changes, use a named tunnel on a domain you manage in Cloudflare.
+A quick tunnel (`*.trycloudflare.com`) needs no setup, but it gets a new address each time it restarts, so the receiver then needs the new connection blob. **Optional upgrade:** a named tunnel on a domain you manage in Cloudflare keeps one address forever. Without `remote_tunnel.json`, DK Remote keeps using quick tunnels.
 
-**With the DASH Parkour Pi** (already logged in to Cloudflare), run this once on the Pi:
+**From a Pi set up for the DASH Parkour party server** (it already has a Cloudflare login), run once on the Pi:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ActuallyDigitsofpi314159/browser-remote-desktop-control/main/setup_remote_tunnel.sh | bash
 ```
 
-It creates the tunnel `dk-remote`, points `remote.digitsandkineto.com` at it, and leaves the party server alone. It finishes by printing one PowerShell line; paste that in the DK Remote folder on the PC and restart DK Remote. The tunnel runs from the PC, and the Pi only did the setup. Set `DK_REMOTE_HOSTNAME` before running it to use a different address.
+It creates the tunnel `dk-remote` and points `remote.<your domain>` at it, without touching the party server's address. It ends by printing a PowerShell command for the DK Remote folder on the PC, which copies the token over SSH (it asks for the Pi's password). Restart DK Remote afterwards. The tunnel runs from the PC, and the Pi only did the setup. On another Linux machine with `cloudflared tunnel login` done, set `DK_REMOTE_HOSTNAME=remote.yourdomain.com` before running it.
 
 **By hand, in the Cloudflare dashboard:**
 
