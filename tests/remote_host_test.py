@@ -145,7 +145,11 @@ class Tunnel(unittest.TestCase):
         try:
             self.assertIsNone(rh.load_tunnel_config())
             rh.TUNNEL_FILE.write_text(json.dumps({"token": "abc", "hostname": "Remote.Example.com"}))
-            self.assertEqual(rh.load_tunnel_config(), {"token": "abc", "hostname": "remote.example.com"})
+            self.assertEqual(rh.load_tunnel_config(), {"token": "abc", "hostname": "remote.example.com", "relay": False})
+            # PowerShell 5 may add a byte-order mark; the relay flag needs a real true.
+            rh.TUNNEL_FILE.write_bytes(b"\xef\xbb\xbf" + json.dumps(
+                {"token": "abc", "hostname": "remote.example.com", "relay": True}).encode())
+            self.assertTrue(rh.load_tunnel_config()["relay"])
             rh.TUNNEL_FILE.write_text(json.dumps({"token": "abc"}))
             with self.assertRaises(ValueError):
                 rh.load_tunnel_config()

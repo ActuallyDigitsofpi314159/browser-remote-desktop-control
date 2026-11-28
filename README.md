@@ -140,6 +140,16 @@ curl -fsSL https://raw.githubusercontent.com/ActuallyDigitsofpi314159/browser-re
 
 It creates the tunnel `dk-remote` and points `remote.<your domain>` at it, without touching the party server's address. It ends by printing a PowerShell command for the DK Remote folder on the PC, which copies the token over SSH (it asks for the Pi's password). Restart DK Remote afterwards. The tunnel runs from the PC, and the Pi only did the setup. On another Linux machine with `cloudflared tunnel login` done, set `DK_REMOTE_HOSTNAME=remote.yourdomain.com` before running it.
 
+**With a Pi backup (recommended if this PC's internet drops sometimes).** Instead of the two steps above, run this once in an administrator PowerShell in the DK Remote folder:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\setup_pi_relay.ps1 -Pi you@yourpi.local -Hostname remote.yourdomain.com
+```
+
+It does the Pi setup over SSH, copies the token, and also runs a backup connector for the same tunnel on the Pi. Cloudflare sends new connections to whichever connector is online. While the PC's internet is down they arrive through the Pi, which forwards them over the home network; established streams are unaffected. A Windows Firewall rule lets only the Pi reach DK Remote on port 8765. Give both devices fixed addresses in your router, or rerun the script if one changes. Add `-Overwrite` if the address still points at a DK Remote tunnel you deleted.
+
+The relay carries only connection setup. Video still goes directly between the devices, so while the PC is offline, new streams work for receivers on the same home network.
+
 **By hand, in the Cloudflare dashboard:**
 
 1. In the Cloudflare dashboard, **Zero Trust → Networks → Tunnels → Create a tunnel** (Cloudflared). Copy the tunnel token.

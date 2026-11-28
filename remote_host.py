@@ -2111,14 +2111,18 @@ def load_tunnel_config():
     Set DK_TUNNEL_TOKEN and DK_TUNNEL_HOSTNAME, or put {"token": ...,
     "hostname": ...} in remote_tunnel.json. Without them a quick tunnel is used,
     whose address (and connection blob) changes each time it restarts.
+    "relay": true means a Raspberry Pi runs a backup connector that reaches this
+    host over the home network (setup_pi_relay.ps1), so the host listens there too.
     """
     token = os.environ.get("DK_TUNNEL_TOKEN", "").strip()
     hostname = os.environ.get("DK_TUNNEL_HOSTNAME", "").strip().lower()
+    relay = os.environ.get("DK_TUNNEL_RELAY") == "1"
     try:
-        saved = json.loads(TUNNEL_FILE.read_text(encoding="utf-8"))
+        saved = json.loads(TUNNEL_FILE.read_text(encoding="utf-8-sig"))
         if isinstance(saved, dict):
             token = token or str(saved.get("token", "")).strip()
             hostname = hostname or str(saved.get("hostname", "")).strip().lower()
+            relay = relay or saved.get("relay") is True
     except (OSError, ValueError):
         pass
     if not token:
@@ -2126,7 +2130,7 @@ def load_tunnel_config():
     if not hostname:
         raise ValueError("A named tunnel token needs its public hostname (DK_TUNNEL_HOSTNAME).")
     connection_link("https://" + hostname)  # Validates the hostname.
-    return {"token": token, "hostname": hostname}
+    return {"token": token, "hostname": hostname, "relay": relay}
 
 
 def cloudflared_path():
@@ -2335,6 +2339,11 @@ def desktop_gui():
     except ValueError as exc:
         named_tunnel = None
         print("[tunnel]", exc, "Using a quick tunnel.")
+    if named_tunnel and named_tunnel["relay"] and "DK_BIND_HOST" not in os.environ:
+        # The Pi's backup connector reaches the host over the home network.
+        # setup_pi_relay.ps1 lets only the Pi through Windows Firewall.
+        globals()["BIND_HOST"] = "0.0.0.0"
+        print("[tunnel] Pi backup connector enabled: listening on the home network for the Pi.")
     tunnel_state = {"restarts": 0, "since": 0.0, "url": None, "failures": 0,
                     "protocol": os.environ.get("DK_TUNNEL_PROTOCOL", "auto").lower()}
     if tunnel_state["protocol"] not in ("auto", "quic", "http2"):
@@ -2498,7 +2507,9 @@ def desktop_gui():
                 url.set(connection_blob(value[1]))
                 if changed:
                     status.set("Ready. Copy the connection blob to the receiving device." +
-                               (" This address stays the same across restarts." if named_tunnel else ""))
+                               (" This address stays the same across restarts." if named_tunnel else "") +
+                               (" If this PC's internet drops, new connections go through the Pi."
+                                if named_tunnel and named_tunnel["relay"] else ""))
             elif kind == "tunnel_error" and running and value[0] is tunnel:
                 restart_tunnel(value[1])
             elif kind == "tunnel_stale" and running and value is tunnel and tunnel.poll() is None:

@@ -8,12 +8,19 @@
 #
 # It creates the tunnel "dk-remote", points remote.<your domain> at it, and
 # prints a command for PowerShell in the DK Remote folder on the PC. The tunnel
-# then runs from the PC; nothing new runs on the Pi. The party server's
-# address is not touched.
+# then runs from the PC. The party server's address is not touched.
 #
 # The domain comes from the DASH Parkour setup. Without that setup, choose the
 # address yourself (note the variable goes after the pipe):
 #   curl -fsSL .../setup_remote_tunnel.sh | DK_REMOTE_HOSTNAME=remote.example.com bash
+#
+# More options, also placed right before "bash":
+#   DK_REMOTE_OVERWRITE=1    take over the address if it still points at an old,
+#                            deleted DK Remote tunnel
+#   DK_RELAY_TARGET=192.168.1.20  also run a backup connector on this Pi that
+#                            forwards to DK Remote at that LAN address, so new
+#                            connections still work while the PC's internet is
+#                            down (setup_pi_relay.ps1 on the PC sets this up)
 
 set -euo pipefail
 
@@ -91,8 +98,10 @@ else
 fi
 
 # Point the address at the tunnel. Re-running is fine; an address that already
-# belongs to something else is left alone.
-if ROUTE="$(cf route dns "$TUNNEL" "$HOSTNAME_WANTED" 2>&1)"; then
+# belongs to something else is left alone unless DK_REMOTE_OVERWRITE=1.
+ROUTE_ARGS=()
+[ "${DK_REMOTE_OVERWRITE:-}" = 1 ] && ROUTE_ARGS=(--overwrite-dns)
+if ROUTE="$(cf route dns ${ROUTE_ARGS[@]+"${ROUTE_ARGS[@]}"} "$TUNNEL" "$HOSTNAME_WANTED" 2>&1)"; then
   ok "$HOSTNAME_WANTED → tunnel $TUNNEL"
 else
   if printf '%s' "$ROUTE" | grep -qi "already configured to route to your tunnel"; then
@@ -100,7 +109,12 @@ else
   else
     bad "Could not point $HOSTNAME_WANTED at the tunnel:"
     printf '%s\n' "$ROUTE" | sed 's/^/      /' >&2
-    bad "If that address is used by something else, pick another with DK_REMOTE_HOSTNAME=..."
+    if printf '%s' "$ROUTE" | grep -qi "already exists"; then
+      bad "The address still has a DNS record. If it was an earlier DK Remote tunnel you deleted,"
+      bad "run again with DK_REMOTE_OVERWRITE=1 right before \"bash\". Otherwise pick another DK_REMOTE_HOSTNAME."
+    else
+      bad "If that address is used by something else, pick another with DK_REMOTE_HOSTNAME=..."
+    fi
     exit 1
   fi
 fi
@@ -108,6 +122,48 @@ fi
 TOKEN="$(cf token "$TUNNEL" 2>/dev/null | tr -d '[:space:]')"
 [ -n "$TOKEN" ] || { bad "Could not read the tunnel token (cloudflared may be too old: sudo apt upgrade cloudflared)."; exit 1; }
 ok "Tunnel token ready"
+
+# Backup connector: a second connector for the same tunnel. Cloudflare sends new
+# connections to whichever connector is online, so when the PC's internet drops,
+# they arrive here and go on to the PC over the home network.
+if [ -n "${DK_RELAY_TARGET:-}" ]; then
+  if ! printf '%s' "$DK_RELAY_TARGET" | grep -qE '^[A-Za-z0-9.-]+(:[0-9]{1,5})?$'; then
+    bad "DK_RELAY_TARGET must look like 192.168.1.20 or 192.168.1.20:8765"; exit 1
+  fi
+  TARGET="$DK_RELAY_TARGET"
+  case "$TARGET" in *:*) ;; *) TARGET="$TARGET:8765" ;; esac
+  CF_BIN="$(command -v cloudflared)"
+  sudo install -d -m 700 /etc/dk-remote-relay </dev/tty
+  printf 'TUNNEL_TOKEN=%s\n' "$TOKEN" | sudo tee /etc/dk-remote-relay/env >/dev/null
+  sudo chmod 600 /etc/dk-remote-relay/env
+  sudo tee /etc/systemd/system/dk-remote-relay.service >/dev/null <<UNIT
+[Unit]
+Description=DK Remote backup tunnel connector (forwards to the PC at $TARGET)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/dk-remote-relay/env
+ExecStart=$CF_BIN --no-autoupdate tunnel --url http://$TARGET run
+Restart=always
+RestartSec=5
+DynamicUser=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  sudo systemctl daemon-reload
+  sudo systemctl enable dk-remote-relay.service >/dev/null 2>&1
+  sudo systemctl restart dk-remote-relay.service
+  sleep 3
+  if systemctl is-active --quiet dk-remote-relay.service; then
+    ok "Backup connector running on this Pi → http://$TARGET"
+  else
+    bad "The backup connector did not start (see: journalctl -u dk-remote-relay)"
+  fi
+fi
+# setup_pi_relay.ps1 fetches the token itself; it does not need the text below.
+[ -n "${DK_QUIET:-}" ] && exit 0
 
 cat <<EOF
 
