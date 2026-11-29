@@ -206,7 +206,7 @@ class Relay(unittest.TestCase):
         rh.TURN_FILE.write_bytes(b"\xef\xbb\xbf" + json.dumps(
             {"cloudflareKeyId": "a" * 32, "cloudflareApiToken": "secret"}).encode())
         self.assertEqual(rh.load_turn_config(), {"cloudflare": ("a" * 32, "secret")})
-        self.assertEqual(rh.turn_summary(), "Cloudflare TURN")
+        self.assertEqual(rh.turn_summary(), "Cloudflare TURN for receivers")
         rh.TURN_FILE.write_text(json.dumps({"cloudflareKeyId": "a" * 32}))
         with self.assertRaises(ValueError):
             rh.load_turn_config()
@@ -248,6 +248,76 @@ class Relay(unittest.TestCase):
                                    {"urls": ["turn:turn.cloudflare.com:3478?transport=udp",
                                              "turns:turn.cloudflare.com:443?transport=tcp"],
                                     "username": "u", "credential": "c"}])
+
+
+class PiRelay(unittest.TestCase):
+    SECRET = "ab" * 32
+
+    def setUp(self):
+        self.saved = rh.TURN_FILE, rh.RTCIceServer, rh.pi_turn_answers
+        rh.TURN_FILE = Path(tempfile.mkdtemp()) / "remote_turn.json"
+        rh.RTCIceServer = lambda **fields: fields
+
+    def tearDown(self):
+        rh.TURN_FILE, rh.RTCIceServer, rh.pi_turn_answers = self.saved
+
+    def write(self, data):
+        rh.TURN_FILE.write_text(json.dumps(data))
+
+    def test_settings_keep_both_relays(self):
+        self.write({"cloudflareKeyId": "a" * 32, "cloudflareApiToken": "t",
+                    "piTurn": {"urls": ["turn:192.168.1.30:3490?transport=udp"], "secret": self.SECRET}})
+        config = rh.load_turn_config()
+        self.assertEqual(config["pi"], {"urls": ["turn:192.168.1.30:3490?transport=udp"], "secret": self.SECRET})
+        self.assertIn("cloudflare", config)
+        self.assertEqual(rh.turn_summary(), "Cloudflare TURN for receivers + Pi relay 192.168.1.30 for this PC")
+        self.write({"piTurn": {"urls": ["turn:192.168.1.30:3490"], "secret": "short"}})
+        with self.assertRaises(ValueError):
+            rh.load_turn_config()
+
+    def test_a_pi_relay_alone_is_for_the_host_only(self):
+        self.write({"piTurn": {"urls": ["turn:192.168.1.30:3490?transport=udp"], "secret": self.SECRET}})
+        self.assertFalse(rh.turn_configured(), "receivers can't reach a home-only relay")
+        servers, relay = asyncio.run(rh.current_ice_servers())
+        self.assertEqual((servers, relay), (rh.STUN_SERVERS, False))
+
+    def test_logins_match_coturn_shared_secret_auth(self):
+        import base64, hashlib, hmac
+        username, credential = rh.pi_turn_login({"secret": self.SECRET}, now=1000, ttl=60)
+        self.assertEqual(username, "1060:dkremote")
+        expected = base64.b64encode(hmac.new(self.SECRET.encode(), b"1060:dkremote", hashlib.sha1).digest()).decode()
+        self.assertEqual(credential, expected)
+
+    def test_host_uses_the_pi_only_when_it_answers(self):
+        self.write({"piTurn": {"urls": ["turn:192.168.1.30:3490?transport=udp"], "secret": self.SECRET}})
+        rh.pi_turn_answers = lambda url: False
+        servers, via_pi = rh.host_ice_servers()
+        self.assertEqual((len(servers), via_pi), (1, False))
+        rh.pi_turn_answers = lambda url: True
+        servers, via_pi = rh.host_ice_servers()
+        self.assertTrue(via_pi)
+        self.assertEqual(servers[1]["urls"], "turn:192.168.1.30:3490?transport=udp")
+        self.assertTrue(servers[1]["username"].endswith(":dkremote"))
+
+    def test_stun_probe(self):
+        import socket, threading
+        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        server.bind(("127.0.0.1", 0))
+        port = server.getsockname()[1]
+
+        def answer():
+            data, address = server.recvfrom(2048)
+            server.sendto(b"\x01\x01\x00\x00" + data[4:20], address)
+
+        thread = threading.Thread(target=answer)
+        thread.start()
+        rh.PI_TURN_CHECK.update(at=0.0, ok=False, url=None)
+
+        self.assertTrue(self.saved[2](f"turn:127.0.0.1:{port}"))
+        thread.join()
+        server.close()
+        rh.PI_TURN_CHECK.update(at=0.0, ok=False, url=None)
+        self.assertFalse(self.saved[2](f"turn:127.0.0.1:{port}", timeout=0.2))
 
 
 class Tunnel(unittest.TestCase):

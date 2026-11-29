@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$Pi,        # The Pi's SSH login, e.g. pi@raspberrypi.local
     [Parameter(Mandatory = $true)][string]$Hostname,  # The permanent address, e.g. remote.example.com
-    [switch]$Overwrite                                # Reclaim an address left by a deleted DK Remote tunnel
+    [switch]$Overwrite,                               # Reclaim an address left by a deleted DK Remote tunnel
+    [switch]$NoMediaRelay                             # Only the tunnel backup, no video relay on the Pi
 )
 
 # Optional upgrade: a permanent DK Remote address with a Raspberry Pi backup.
@@ -12,6 +13,10 @@ param(
 #     Remote through the Pi over the home network.
 #   - Copies the tunnel token here (remote_tunnel.json, ignored by git).
 #   - Lets only the Pi reach DK Remote on port 8765 (Windows Firewall rule).
+#   - Runs a video relay (TURN) on the Pi, for home-network use only: when the
+#     receiver can't link to this PC directly, or this PC's internet is acting
+#     up, the video goes PC -> Pi (home network) -> receiver. The DASH Parkour
+#     relay is not changed. Skip it with -NoMediaRelay.
 # Run in an administrator PowerShell from the DK Remote folder. SSH asks for
 # the Pi's password (a few times unless you use an SSH key).
 
@@ -56,6 +61,25 @@ Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue | Remove-Ne
 New-NetFirewallRule -DisplayName $rule -Direction Inbound -Protocol TCP -LocalPort 8765 `
     -RemoteAddress $piIp -Action Allow -Profile Any | Out-Null
 Write-Host "Firewall: only $piIp may reach DK Remote on port 8765."
+
+if (-not $NoMediaRelay) {
+    Write-Host 'Setting up the video relay on the Pi...'
+    $turnScript = 'https://raw.githubusercontent.com/ActuallyDigitsofpi314159/browser-remote-desktop-control/main/setup_pi_turn.sh'
+    ssh -t $Pi "curl -fsSL $turnScript | bash"
+    if ($LASTEXITCODE -ne 0) { throw 'The video relay setup on the Pi failed; see the messages above.' }
+    $secret = ((ssh $Pi 'cat ~/.dk-remote-turn-secret') -join '') -replace '\s', ''
+    if ($LASTEXITCODE -ne 0 -or $secret -notmatch '^[0-9a-f]{32,128}$') { throw 'Could not read the relay secret from the Pi.' }
+    $turnFile = Join-Path $PSScriptRoot 'remote_turn.json'
+    $turn = [ordered]@{}
+    if (Test-Path $turnFile) {
+        # Keep a Cloudflare relay for the receiver if one is set up.
+        $old = Get-Content -Raw $turnFile | ConvertFrom-Json
+        foreach ($property in $old.PSObject.Properties) { $turn[$property.Name] = $property.Value }
+    }
+    $turn['piTurn'] = [ordered]@{ urls = @("turn:${piIp}:3490?transport=udp"); secret = $secret }
+    Set-Content -Path $turnFile -Value ($turn | ConvertTo-Json -Depth 5 -Compress) -Encoding ascii
+    Write-Host "Video relay: $piIp port 3490 (saved in remote_turn.json, ignored by git)."
+}
 
 Write-Host ''
 Write-Host "Done. Restart DK Remote; its address is now https://$Hostname." -ForegroundColor Green

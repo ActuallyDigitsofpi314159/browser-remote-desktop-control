@@ -123,6 +123,11 @@ test('phones report their screen in the current orientation, with touch details'
   };
   assert.deepEqual(run(402, 800, null), {width:1206, height:2622, touch:true, dpr:3});
   assert.deepEqual(run(874, 380, 200), {width:2622, height:1206, touch:true, dpr:3, scale:200});
+  const homeScreen = vm.createContext({Math, touchDevice:true, windowsScale:null,
+    window:{devicePixelRatio:3, innerWidth:402, innerHeight:812, navigator:{standalone:true}, screen:{width:402, height:874}}});
+  vm.runInContext(source('function controllerScreen(', 'function updateReceiverPixels('), homeScreen);
+  assert.deepEqual(JSON.parse(JSON.stringify(homeScreen.controllerScreen())), {width:1206, height:2436, touch:true, dpr:3},
+    'from the Home Screen, the area below the status bar');
 });
 
 test('playback mode no longer depends on WebCodecs or encoded streams', () => {

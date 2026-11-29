@@ -8,7 +8,13 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\setup_turn.ps1
 # It asks for the TURN key's ID and API token and saves them in
 # remote_turn.json (ignored by git). Restart DK Remote afterwards.
-# To turn the relay off again, delete remote_turn.json.
+# To turn it off again, remove "cloudflareKeyId" and "cloudflareApiToken" from
+# remote_turn.json (or delete the file if it has nothing else).
+#
+# If this Cloudflare account also runs the DASH Parkour relay, use a different
+# account: the DASH server's budget guard counts all TURN traffic on the
+# account, so streaming video would use up its daily share and switch the game
+# relay off. The relay on the Pi (setup_pi_relay.ps1) has no such limit.
 
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
@@ -31,6 +37,16 @@ try {
 }
 if (-not $reply.iceServers) { throw 'Cloudflare answered without relay servers.' }
 
-$config = @{ cloudflareKeyId = $keyId; cloudflareApiToken = $token } | ConvertTo-Json -Compress
-Set-Content -Path (Join-Path $PSScriptRoot 'remote_turn.json') -Value $config -Encoding ascii
-Write-Host 'Saved remote_turn.json. Restart DK Remote; the host window shows "TURN relay: Cloudflare TURN".'
+$turnFile = Join-Path $PSScriptRoot 'remote_turn.json'
+$turn = [ordered]@{}
+if (Test-Path $turnFile) {
+    # Keep the Pi relay (piTurn) if setup_pi_relay.ps1 set one up.
+    $old = Get-Content -Raw $turnFile | ConvertFrom-Json
+    foreach ($property in $old.PSObject.Properties) {
+        if ($property.Name -notin 'cloudflareKeyId', 'cloudflareApiToken', 'iceServers') { $turn[$property.Name] = $property.Value }
+    }
+}
+$turn['cloudflareKeyId'] = $keyId
+$turn['cloudflareApiToken'] = $token
+Set-Content -Path $turnFile -Value ($turn | ConvertTo-Json -Depth 5 -Compress) -Encoding ascii
+Write-Host 'Saved remote_turn.json. Restart DK Remote; the host window shows "TURN relay: Cloudflare TURN for receivers".'

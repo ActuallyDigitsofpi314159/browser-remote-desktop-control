@@ -2059,10 +2059,14 @@ TURN_TTL = 86400
 
 
 def load_turn_config():
-    """remote_turn.json: a Cloudflare TURN key, or any TURN server's details.
+    """remote_turn.json: relays for the receiver and/or for this host.
 
-    {"cloudflareKeyId": "...", "cloudflareApiToken": "..."}  short-lived logins
-    {"iceServers": [{"urls": ["turn:host:3478"], "username": "...", "credential": "..."}]}
+    For the receiver (it connects to them over the internet):
+      {"cloudflareKeyId": "...", "cloudflareApiToken": "..."}  short-lived logins
+      {"iceServers": [{"urls": ["turn:host:3478"], "username": "...", "credential": "..."}]}
+    For this host (setup_pi_relay.ps1 writes it): a relay on a Pi at home that
+    this PC reaches over the home network, so video can go PC -> Pi -> receiver.
+      {"piTurn": {"urls": ["turn:192.168.1.30:3490?transport=udp"], "secret": "..."}}
     """
     try:
         saved = json.loads(TURN_FILE.read_text(encoding="utf-8-sig"))
@@ -2072,16 +2076,27 @@ def load_turn_config():
         raise ValueError(f"{TURN_FILE.name} is not valid JSON: {exc}")
     if not isinstance(saved, dict):
         raise ValueError(f"{TURN_FILE.name} must contain a JSON object")
+    config = {}
     key_id = str(saved.get("cloudflareKeyId", "")).strip()
     token = str(saved.get("cloudflareApiToken", "")).strip()
     if key_id or token:
         if not re.fullmatch(r"[A-Za-z0-9]{16,64}", key_id) or not token:
             raise ValueError(f"{TURN_FILE.name} needs both cloudflareKeyId and cloudflareApiToken")
-        return {"cloudflare": (key_id, token)}
-    servers = saved.get("iceServers")
-    if isinstance(servers, list) and servers:
-        return {"static": clean_ice_servers(servers)}
-    raise ValueError(f"{TURN_FILE.name} has no cloudflareKeyId or iceServers")
+        config["cloudflare"] = (key_id, token)
+    elif isinstance(saved.get("iceServers"), list) and saved["iceServers"]:
+        config["static"] = clean_ice_servers(saved["iceServers"])
+    pi = saved.get("piTurn")
+    if pi is not None:
+        urls = pi.get("urls") if isinstance(pi, dict) else None
+        secret = pi.get("secret") if isinstance(pi, dict) else None
+        urls = [url for url in urls if isinstance(url, str) and re.match(r"^turn:[\w.-]+:\d+(\?transport=udp)?$", url)] \
+            if isinstance(urls, list) else []
+        if not urls or not isinstance(secret, str) or not re.fullmatch(r"[0-9a-f]{32,128}", secret):
+            raise ValueError(f"{TURN_FILE.name}: piTurn needs a turn: address and its secret")
+        config["pi"] = {"urls": urls[:1], "secret": secret}
+    if not config:
+        raise ValueError(f"{TURN_FILE.name} has no cloudflareKeyId, iceServers or piTurn")
+    return config
 
 
 def clean_ice_servers(servers):
@@ -2106,9 +2121,64 @@ def clean_ice_servers(servers):
 
 def turn_configured():
     try:
-        return load_turn_config() is not None
+        config = load_turn_config()
     except ValueError:
         return False
+    return bool(config and ("cloudflare" in config or "static" in config))
+
+
+def pi_turn_login(pi, now=None, ttl=TURN_TTL):
+    """A coturn shared-secret (use-auth-secret) login for the relay on the Pi."""
+    username = f"{int((now or time.time()) + ttl)}:dkremote"
+    credential = base64.b64encode(hmac.new(pi["secret"].encode(), username.encode(), hashlib.sha1).digest()).decode()
+    return username, credential
+
+
+PI_TURN_CHECK = {"at": 0.0, "ok": False, "url": None}
+
+
+def pi_turn_answers(url, timeout=0.6):
+    """A STUN binding request to the Pi's relay: is it up? (cached for a minute)
+
+    An unreachable relay would otherwise stall the host's candidate gathering.
+    """
+    now = time.monotonic()
+    if PI_TURN_CHECK["url"] == url and now - PI_TURN_CHECK["at"] < 60:
+        return PI_TURN_CHECK["ok"]
+    match = re.match(r"^turn:([\w.-]+):(\d+)", url)
+    ok = False
+    if match:
+        transaction = secrets.token_bytes(12)
+        request = b"\x00\x01\x00\x00\x21\x12\xa4\x42" + transaction
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.settimeout(timeout)
+                probe.sendto(request, (match.group(1), int(match.group(2))))
+                reply, _address = probe.recvfrom(2048)
+                ok = len(reply) >= 20 and reply[:2] == b"\x01\x01" and reply[8:20] == transaction
+        except OSError:
+            ok = False
+    PI_TURN_CHECK.update(at=now, ok=ok, url=url)
+    return ok
+
+
+def host_ice_servers():
+    """STUN, plus the Pi's relay for this host's side when it is set up and up."""
+    servers = [RTCIceServer(urls="stun:stun.cloudflare.com:3478")]
+    try:
+        config = load_turn_config()
+    except ValueError as exc:
+        print("[turn]", exc)
+        return servers, False
+    pi = (config or {}).get("pi")
+    if not pi:
+        return servers, False
+    if not pi_turn_answers(pi["urls"][0]):
+        print("[turn] The relay on the Pi isn't answering; connecting without it.")
+        return servers, False
+    username, credential = pi_turn_login(pi)
+    servers.append(RTCIceServer(urls=pi["urls"][0], username=username, credential=credential))
+    return servers, True
 
 
 def turn_summary():
@@ -2118,7 +2188,14 @@ def turn_summary():
         return "error: " + str(exc)
     if config is None:
         return "off (peer-to-peer only; see remote_turn.json in the README)"
-    return "Cloudflare TURN" if "cloudflare" in config else "custom TURN server"
+    parts = []
+    if "cloudflare" in config:
+        parts.append("Cloudflare TURN for receivers")
+    elif "static" in config:
+        parts.append("custom TURN server for receivers")
+    if "pi" in config:
+        parts.append("Pi relay " + config["pi"]["urls"][0].split(":")[1] + " for this PC")
+    return " + ".join(parts)
 
 
 def fetch_cloudflare_ice(key_id, token, ttl=TURN_TTL, opener=None):
@@ -2137,7 +2214,7 @@ def fetch_cloudflare_ice(key_id, token, ttl=TURN_TTL, opener=None):
 
 async def current_ice_servers():
     config = load_turn_config()
-    if config is None:
+    if config is None or not ("static" in config or "cloudflare" in config):
         return STUN_SERVERS, False
     if "static" in config:
         return config["static"], True
@@ -2155,11 +2232,16 @@ async def ice(request):
     if not request_authorized(request):
         return web.json_response({"error": "Invalid connection code"}, status=403)
     try:
+        host_relay = "pi" in (load_turn_config() or {})
+    except ValueError:
+        host_relay = False
+    try:
         servers, relay = await current_ice_servers()
     except Exception as exc:
         print("[turn] Relay unavailable:", exc)
-        return web.json_response({"iceServers": STUN_SERVERS, "relay": False, "error": str(exc)[:200]})
-    return web.json_response({"iceServers": servers, "relay": relay},
+        return web.json_response({"iceServers": STUN_SERVERS, "relay": False, "hostRelay": host_relay,
+                                  "error": str(exc)[:200]})
+    return web.json_response({"iceServers": servers, "relay": relay, "hostRelay": host_relay},
                              headers={"Cache-Control": "no-store"})
 
 
@@ -2222,8 +2304,10 @@ async def create_session(request, params, remote_offer, requested_resolution,
     print(f'[capture] {selected["name"]} ({selected["identity"]}) '
           f'=> {"AVFoundation screen" if IS_MAC else "DXGI adapter/output"} {selected["output"]}')
 
-    pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=[
-        RTCIceServer(urls="stun:stun.cloudflare.com:3478")]))
+    ice_servers, via_pi = await asyncio.to_thread(host_ice_servers)
+    if via_pi:
+        print("[turn] The Pi relay is ready for this stream if a direct link fails.")
+    pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=ice_servers))
     pcs.add(pc)
     session_id = secrets.token_hex(8)
     try:

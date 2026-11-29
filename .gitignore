@@ -4,3 +4,4 @@ __pycache__/
 remote_secret.txt
 remote_tunnel.json
 remote_turn.json
+remote_settings.json
