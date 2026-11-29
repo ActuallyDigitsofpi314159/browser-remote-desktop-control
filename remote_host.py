@@ -37,7 +37,7 @@ except ImportError:  # Older checkouts without the display manager.
 HOST = "127.0.0.1"
 BIND_HOST = os.environ.get("DK_BIND_HOST", HOST)
 PORT = 8765
-BUILD_VERSION = "2026.11.27.1"
+BUILD_VERSION = "2026.11.29.1"
 IS_MAC = sys.platform == "darwin"
 FPS = int(os.environ.get("DK_FPS", "60"))
 WIDTH = 1366
@@ -97,6 +97,8 @@ SECRET_FILE = BASE / "remote_secret.txt"
 SETTINGS_FILE = BASE / "remote_settings.json"
 # Optional named Cloudflare tunnel (stable address). Kept out of git.
 TUNNEL_FILE = BASE / "remote_tunnel.json"
+# Optional TURN relay for networks where peer-to-peer fails. Kept out of git.
+TURN_FILE = BASE / "remote_turn.json"
 FFMPEG_EXE = None
 SECRET = SECRET_FILE.read_text(encoding="utf-8").strip() if SECRET_FILE.exists() else secrets.token_urlsafe(32)
 if not SECRET_FILE.exists():
@@ -113,12 +115,28 @@ try:
 except (OSError, ValueError, TypeError):
     pass
 
+if os.name == "nt":
+    # Per-monitor DPI awareness: cursor and touch positions stay in physical
+    # pixels even when Windows scaling changes while streaming to a phone.
+    try:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+
 pcs = set()
 sessions = {}
 keyboard = KeyboardController()
 mouse = MouseController()
 escape_task = None
 PLAYOUT_URI = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
+# Playback renders each frame as soon as it is decoded (zero playout delay).
+# Over a TURN relay the receiver asks for up to this much jitter smoothing.
 # This is a browser hint, not a fixed queue or an enforced latency ceiling.
 PLAYOUT_MAX_MS = max(0, min(40950, int(os.environ.get("DK_PLAYOUT_MAX_MS", "40")))) // 10 * 10
 HOST_QUEUE_MS = max(0, int(os.environ.get("DK_HOST_QUEUE_MS", "50")))
@@ -498,6 +516,25 @@ async def select_managed_display():
             await asyncio.sleep(0.25)
 
 
+async def apply_receiver_scale(selected, screen, managed=None):
+    """Phones get Windows text at a readable size (virtual displays only)."""
+    if (IS_MAC or display_manager is None or CAPTURE_DISPLAY not in ("virtual", MANAGED_DISPLAY)
+            or (managed is not None and not managed.first)):
+        return None
+    scale = display_manager.receiver_scale(screen)
+    if not scale:
+        return None
+    try:
+        applied = await asyncio.to_thread(display_manager.set_scale, selected["name"], scale)
+    except Exception as exc:
+        print("[display] Could not change Windows scale:", exc)
+        return None
+    if applied:
+        selected["scale"] = applied
+        print(f"[display] Windows scale {applied}% for this receiver")
+    return applied
+
+
 async def capture_for_controller(requested, managed=None):
     if managed is not None:
         await managed.acquire(requested)
@@ -819,6 +856,7 @@ class HostInputState:
         self.last_error = 0
         self.scroll_remainder = [0.0, 0.0]
         self.page_height = page_height
+        self.touch = None
 
     def key(self, name, code, down):
         identity = code or name
@@ -863,6 +901,8 @@ class HostInputState:
                 pass
         self.buttons.clear()
         self.scroll_remainder = [0.0, 0.0]
+        if self.touch:
+            self.touch.release_all()
 
     def scroll_pixels(self, dx, dy, line_pixels=16):
         line_pixels = max(8.0, min(64.0, float(line_pixels)))
@@ -919,6 +959,173 @@ def move_mouse_relative(dx, dy):
             inject_event(event)
         else:
             mouse.move(dx, dy)
+
+
+class PointerInfo(ctypes.Structure):
+    _fields_ = [("pointerType", ctypes.c_uint32), ("pointerId", ctypes.c_uint32),
+                ("frameId", ctypes.c_uint32), ("pointerFlags", ctypes.c_uint32),
+                ("sourceDevice", ctypes.c_void_p), ("hwndTarget", ctypes.c_void_p),
+                ("ptPixelLocation", ctypes.c_int32 * 2), ("ptHimetricLocation", ctypes.c_int32 * 2),
+                ("ptPixelLocationRaw", ctypes.c_int32 * 2), ("ptHimetricLocationRaw", ctypes.c_int32 * 2),
+                ("dwTime", ctypes.c_uint32), ("historyCount", ctypes.c_uint32),
+                ("InputData", ctypes.c_int32), ("dwKeyStates", ctypes.c_uint32),
+                ("PerformanceCount", ctypes.c_uint64), ("ButtonChangeType", ctypes.c_int32)]
+
+
+class TouchRect(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_int32), ("top", ctypes.c_int32),
+                ("right", ctypes.c_int32), ("bottom", ctypes.c_int32)]
+
+
+class PointerTouchInfo(ctypes.Structure):
+    _fields_ = [("pointerInfo", PointerInfo), ("touchFlags", ctypes.c_uint32),
+                ("touchMask", ctypes.c_uint32), ("rcContact", TouchRect), ("rcContactRaw", TouchRect),
+                ("orientation", ctypes.c_uint32), ("pressure", ctypes.c_uint32)]
+
+
+class TouchInput:
+    """The receiver's fingers as a real Windows touchscreen (InjectTouchInput).
+
+    The receiver sends every finger that is touching, each time one changes.
+    Windows needs all touching contacts in every injected frame, and cancels a
+    contact that is not updated for a while, so held fingers are repeated.
+    On macOS (no touch injection) the first finger drives the mouse instead.
+    """
+
+    MAX_CONTACTS = 10
+    HOLD_REPEAT = 0.1
+    PT_TOUCH = 2
+    DOWN, UPDATE, UP = 0x10000, 0x20000, 0x40000
+    IN_RANGE, IN_CONTACT, CANCELED = 0x2, 0x4, 0x8000
+    TOUCH_MASK_CONTACTAREA = 0x1
+    windows_ready = None
+
+    def __init__(self, selected=None, inject=None):
+        self.selected = selected
+        self.inject = inject or self._windows_inject
+        self.active = {}
+        self.last_frame = 0.0
+        self.mouse_id = None
+        self.repeat_task = None
+
+    def position(self, x, y):
+        x = max(0.0, min(1.0, float(x)))
+        y = max(0.0, min(1.0, float(y)))
+        if self.selected and self.selected.get("bounds"):
+            left, top, right, bottom = self.selected["bounds"]
+        else:
+            width, height = screen_size()
+            left, top, right, bottom = 0, 0, width, height
+        return (left + round(x * max(0, right - left - 1)),
+                top + round(y * max(0, bottom - top - 1)))
+
+    def frame(self, points):
+        """points: [{"id": 0-9, "x": 0-1, "y": 0-1, "state": down|move|up|cancel}]"""
+        contacts, ending = [], []
+        for point in points[:self.MAX_CONTACTS] if isinstance(points, list) else []:
+            if not isinstance(point, dict):
+                continue
+            ident = point.get("id")
+            state = point.get("state")
+            if type(ident) is not int or not 0 <= ident < self.MAX_CONTACTS:
+                continue
+            if state not in ("down", "move", "up", "cancel"):
+                continue
+            if state in ("down", "move"):
+                position = self.position(point.get("x", 0), point.get("y", 0))
+                if state == "down" and ident in self.active:
+                    ending.append((ident, self.active[ident], "up"))  # A missed lift.
+                    self.inject(ending)
+                    ending = []
+                    del self.active[ident]
+                flag = "down" if ident not in self.active else "move"
+                self.active[ident] = position
+                contacts.append((ident, position, flag))
+            elif ident in self.active:
+                contacts.append((ident, self.active.pop(ident), state))
+        # Fingers that are still touching but did not change are repeated as-is.
+        changed = {ident for ident, _position, _state in contacts}
+        contacts += [(ident, position, "move") for ident, position in self.active.items()
+                     if ident not in changed]
+        if contacts:
+            self.inject(contacts)
+            self.last_frame = time.monotonic()
+        self._keep_alive()
+
+    def release_all(self):
+        if self.active:
+            contacts = [(ident, position, "cancel") for ident, position in self.active.items()]
+            self.active.clear()
+            try:
+                self.inject(contacts)
+            except Exception:
+                pass
+        if self.repeat_task and not self.repeat_task.done():
+            self.repeat_task.cancel()
+        self.repeat_task = None
+
+    def _keep_alive(self):
+        if not self.active or (self.repeat_task and not self.repeat_task.done()):
+            return
+        try:
+            self.repeat_task = asyncio.get_running_loop().create_task(self._repeat())
+        except RuntimeError:
+            self.repeat_task = None  # No event loop (tests).
+
+    async def _repeat(self):
+        while self.active:
+            await asyncio.sleep(self.HOLD_REPEAT)
+            if self.active and time.monotonic() - self.last_frame >= self.HOLD_REPEAT:
+                try:
+                    self.inject([(ident, position, "move") for ident, position in self.active.items()])
+                except Exception as exc:
+                    print("[touch]", exc)
+                    self.active.clear()
+                    return
+                self.last_frame = time.monotonic()
+
+    def _windows_inject(self, contacts):
+        if os.name != "nt":
+            self._mouse_fallback(contacts)
+            return
+        user32 = ctypes.windll.user32
+        if TouchInput.windows_ready is None:
+            # TOUCH_FEEDBACK_DEFAULT shows Windows' touch circles.
+            TouchInput.windows_ready = bool(user32.InitializeTouchInjection(self.MAX_CONTACTS, 0x1))
+        if not TouchInput.windows_ready:
+            raise RuntimeError("Windows touch injection is unavailable (Windows 8 or newer is needed).")
+        frame = (PointerTouchInfo * len(contacts))()
+        for item, (ident, (x, y), state) in zip(frame, contacts):
+            info = item.pointerInfo
+            info.pointerType = self.PT_TOUCH
+            info.pointerId = ident
+            info.ptPixelLocation[0], info.ptPixelLocation[1] = x, y
+            info.pointerFlags = {"down": self.DOWN | self.IN_RANGE | self.IN_CONTACT,
+                                 "move": self.UPDATE | self.IN_RANGE | self.IN_CONTACT,
+                                 "up": self.UP,
+                                 "cancel": self.UP | self.CANCELED}[state]
+            item.touchMask = self.TOUCH_MASK_CONTACTAREA
+            item.rcContact = TouchRect(x - 2, y - 2, x + 2, y + 2)
+        user32.InjectTouchInput.argtypes = [ctypes.c_uint32, ctypes.POINTER(PointerTouchInfo)]
+        if not user32.InjectTouchInput(len(contacts), frame):
+            error = ctypes.GetLastError()
+            if contacts and all(state in ("up", "cancel") for _i, _p, state in contacts):
+                return  # Windows already ended these contacts.
+            raise RuntimeError(f"Windows rejected touch input (error {error}). "
+                               "Run the host as administrator for elevated apps.")
+
+    def _mouse_fallback(self, contacts):
+        for ident, position, state in contacts:
+            if self.mouse_id is None and state == "down":
+                self.mouse_id = ident
+            if ident != self.mouse_id:
+                continue
+            mouse.position = position
+            if state == "down":
+                mouse.press(Button.left)
+            elif state in ("up", "cancel"):
+                mouse.release(Button.left)
+                self.mouse_id = None
 
 
 class LatestH264Track(MediaStreamTrack):
@@ -1666,6 +1873,18 @@ def _handle_control_message(channel, raw, track=None, selected=None, audio=None,
         if input_state:
             input_state.release_all()
         return
+    if kind == "touch":
+        if input_state and input_state.touch:
+            input_state.touch.frame(msg.get("points"))
+        return
+    if kind == "smoothing":
+        # The receiver asks for jitter smoothing only on relayed (TURN) paths.
+        if playout is not None:
+            wanted = PLAYOUT_MAX_MS if msg.get("relay") is True else 0
+            if playout.max_ms != wanted:
+                playout.max_ms = wanted
+                print(f"[latency] Playout hint 0-{wanted} ms ({'relayed' if wanted else 'direct'} path)")
+        return
     if kind == "escape":
         if escape_task is None or escape_task.done():
             escape_task = asyncio.create_task(release_host_pointer_and_escape(
@@ -1695,7 +1914,8 @@ def _handle_control_message(channel, raw, track=None, selected=None, audio=None,
                                      "gop": GOP, "vbvBuffer": video["buffer"],
                                      "encoder": selected.get("encoder") if selected else None,
                                      "multipass": nvenc_multipass(bool(pipeline and pipeline.fast)) if selected and selected.get("encoder") == "nvenc" else None,
-                                     "playback": "fast" if pipeline and pipeline.fast else "standard",
+                                     "playback": "fast",
+                                     "turn": turn_configured(),
                                      "rateMode": EFFECTIVE_RATE_MODE, "maxrate": video["maxrate"],
                                      "streamMode": "adaptive" if pipeline and pipeline.task is not None else "stable",
                                      "rateNote": pipeline.rate.reason if pipeline else "Fixed bitrate",
@@ -1821,7 +2041,7 @@ def select_client_page(base):
     return max(candidates, key=lambda item: item[0])[1] if candidates else None
 
 
-async def offer(request):
+def request_authorized(request):
     supplied_secret = request.headers.get("X-Remote-Secret", "")
     authorized = secrets.compare_digest(supplied_secret, SECRET)
     if not authorized and supplied_secret.startswith("dk1."):
@@ -1830,7 +2050,121 @@ async def offer(request):
                 supplied_secret, connection_code(request.headers.get("X-Remote-Host", "")))
         except ValueError:
             pass
-    if not authorized:
+    return authorized
+
+
+STUN_SERVERS = [{"urls": ["stun:stun.cloudflare.com:3478"]}]
+TURN_CACHE = {"servers": None, "expires": 0.0}
+TURN_TTL = 86400
+
+
+def load_turn_config():
+    """remote_turn.json: a Cloudflare TURN key, or any TURN server's details.
+
+    {"cloudflareKeyId": "...", "cloudflareApiToken": "..."}  short-lived logins
+    {"iceServers": [{"urls": ["turn:host:3478"], "username": "...", "credential": "..."}]}
+    """
+    try:
+        saved = json.loads(TURN_FILE.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{TURN_FILE.name} is not valid JSON: {exc}")
+    if not isinstance(saved, dict):
+        raise ValueError(f"{TURN_FILE.name} must contain a JSON object")
+    key_id = str(saved.get("cloudflareKeyId", "")).strip()
+    token = str(saved.get("cloudflareApiToken", "")).strip()
+    if key_id or token:
+        if not re.fullmatch(r"[A-Za-z0-9]{16,64}", key_id) or not token:
+            raise ValueError(f"{TURN_FILE.name} needs both cloudflareKeyId and cloudflareApiToken")
+        return {"cloudflare": (key_id, token)}
+    servers = saved.get("iceServers")
+    if isinstance(servers, list) and servers:
+        return {"static": clean_ice_servers(servers)}
+    raise ValueError(f"{TURN_FILE.name} has no cloudflareKeyId or iceServers")
+
+
+def clean_ice_servers(servers):
+    """Keep well-formed entries; drop port 53, which browsers block (it only delays gathering)."""
+    cleaned = []
+    for server in servers if isinstance(servers, list) else []:
+        if not isinstance(server, dict):
+            continue
+        urls = server.get("urls")
+        urls = [urls] if isinstance(urls, str) else urls if isinstance(urls, list) else []
+        urls = [url for url in urls if isinstance(url, str) and re.match(r"^(stun|turns?):", url)
+                and not re.search(r":53(\?|$)", url)]
+        if not urls:
+            continue
+        entry = {"urls": urls}
+        for field in ("username", "credential"):
+            if isinstance(server.get(field), str):
+                entry[field] = server[field]
+        cleaned.append(entry)
+    return cleaned
+
+
+def turn_configured():
+    try:
+        return load_turn_config() is not None
+    except ValueError:
+        return False
+
+
+def turn_summary():
+    try:
+        config = load_turn_config()
+    except ValueError as exc:
+        return "error: " + str(exc)
+    if config is None:
+        return "off (peer-to-peer only; see remote_turn.json in the README)"
+    return "Cloudflare TURN" if "cloudflare" in config else "custom TURN server"
+
+
+def fetch_cloudflare_ice(key_id, token, ttl=TURN_TTL, opener=None):
+    import urllib.request
+    request = urllib.request.Request(
+        f"https://rtc.live.cloudflare.com/v1/turn/keys/{key_id}/credentials/generate-ice-servers",
+        data=json.dumps({"ttl": ttl}).encode(), method="POST",
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    with (opener or urllib.request.urlopen)(request, timeout=8) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    servers = clean_ice_servers(data.get("iceServers") if isinstance(data, dict) else None)
+    if not any(url.startswith("turn") for server in servers for url in server["urls"]):
+        raise RuntimeError("Cloudflare returned no TURN servers")
+    return servers
+
+
+async def current_ice_servers():
+    config = load_turn_config()
+    if config is None:
+        return STUN_SERVERS, False
+    if "static" in config:
+        return config["static"], True
+    now = time.time()
+    if TURN_CACHE["servers"] is None or TURN_CACHE["expires"] - now < 3 * 3600:
+        TURN_CACHE["servers"] = await asyncio.to_thread(fetch_cloudflare_ice, *config["cloudflare"])
+        TURN_CACHE["expires"] = now + TURN_TTL
+    return TURN_CACHE["servers"], True
+
+
+async def ice(request):
+    """Relay logins for the receiver. Needs the access code, like /offer."""
+    if request.method == "OPTIONS":
+        return web.Response(status=204)
+    if not request_authorized(request):
+        return web.json_response({"error": "Invalid connection code"}, status=403)
+    try:
+        servers, relay = await current_ice_servers()
+    except Exception as exc:
+        print("[turn] Relay unavailable:", exc)
+        return web.json_response({"iceServers": STUN_SERVERS, "relay": False, "error": str(exc)[:200]})
+    return web.json_response({"iceServers": servers, "relay": relay},
+                             headers={"Cache-Control": "no-store"})
+
+
+async def offer(request):
+    if not request_authorized(request):
         return web.json_response({"error": "Invalid connection code"}, status=403)
     try:
         params = await request.json()
@@ -1844,10 +2178,10 @@ async def offer(request):
         stream_mode = params.get("streamMode", "stable")
         if stream_mode not in ("stable", "adaptive"):
             raise ValueError("Streaming mode must be stable or adaptive")
-        # Older receivers do not send it; their standard playback stays as it was.
-        playback = params.get("playback", "standard")
-        if playback not in ("fast", "standard"):
-            raise ValueError("Playback must be fast or standard")
+        # Standard playback was removed; older receivers may still send it.
+        if params.get("playback", "fast") not in ("fast", "standard"):
+            raise ValueError("Playback must be fast")
+        playback = "fast"
         client_id = params.get("clientId")
         if client_id is not None and (not isinstance(client_id, str) or
                                       not re.fullmatch(r"[A-Za-z0-9_-]{8,80}", client_id)):
@@ -1877,6 +2211,7 @@ async def create_session(request, params, remote_offer, requested_resolution,
                 await session["cleanup"]()
         async with request.app["display_config_lock"]:
             selected = await capture_for_controller(requested_resolution, managed)
+            await apply_receiver_scale(selected, params.get("screen"), managed)
         if params.get("screen") is None:
             selected["resolutionNote"] = "This HTML client did not report its screen size. Close the old client/about:blank tab and open the updated HTML."
             print("[client] Older HTML connected without screen resolution; using the compatibility resolution.")
@@ -1896,8 +2231,8 @@ async def create_session(request, params, remote_offer, requested_resolution,
         live_track = pipeline.track
         sender = pc.addTrack(live_track)
         force_h264(pc, sender)
-        playout = install_low_delay_sender(sender, 0 if fast else PLAYOUT_MAX_MS)
-        print(f"[latency] {playback.capitalize()} playback: playout hint 0-{0 if fast else PLAYOUT_MAX_MS} ms")
+        playout = install_low_delay_sender(sender, 0)
+        print("[latency] Playout hint 0 ms (relayed paths may ask for 0-%d ms)" % PLAYOUT_MAX_MS)
         install_bandwidth_feedback(sender, pipeline.rate)
         retain_retransmissions()
         if stream_mode == "adaptive":
@@ -1929,6 +2264,7 @@ async def create_session(request, params, remote_offer, requested_resolution,
             print("[audio] Unavailable:", exc, "- install with: python3 -m pip install soundcard numpy")
 
     input_state = HostInputState(page_height=selected["height"])
+    input_state.touch = TouchInput(selected)
     sessions[session_id] = {"pc": pc, "pipeline": pipeline,
                             "track": live_track, "audio_track": audio_track,
                             "selected": selected, "input_state": input_state,
@@ -1961,7 +2297,8 @@ async def create_session(request, params, remote_offer, requested_resolution,
                                          "gop": GOP, "vbvBuffer": video["buffer"],
                                          "encoder": selected.get("encoder"),
                                          "multipass": nvenc_multipass(pipeline.fast) if selected.get("encoder") == "nvenc" else None,
-                                         "playback": "fast" if pipeline.fast else "standard",
+                                         "playback": "fast",
+                                         "turn": turn_configured(),
                                          "inputAdmin": is_admin(), "mouseState": host_mouse_state(selected),
                                          "playoutMaxMs": playout.max_ms if playout and playout.extension_id else None,
                                          "videoProfile": "baseline",
@@ -2101,6 +2438,8 @@ def make_app():
     app.router.add_get("/health", health)
     app.router.add_post("/offer", offer)
     app.router.add_options("/offer", offer)
+    app.router.add_post("/ice", ice)
+    app.router.add_options("/ice", ice)
     app.on_shutdown.append(on_shutdown)
     return app
 
@@ -2617,7 +2956,8 @@ def main():
     print(f" Encoder options  : {', '.join(ENCODER_CANDIDATES)} / {EFFECTIVE_RATE_MODE} / "
           f"{video['bitrate']} target / {video['maxrate'] if EFFECTIVE_RATE_MODE == 'vbr' else video['bitrate']} ceiling / "
           f"{video['buffer']} VBV / {GOP}-frame GOP")
-    print(f" Playout hint     : fast 0 ms / standard 0-{PLAYOUT_MAX_MS} ms (browser best effort)")
+    print(f" Playout hint     : 0 ms direct / 0-{PLAYOUT_MAX_MS} ms over a TURN relay (browser best effort)")
+    print(f" TURN relay       : {turn_summary()}")
     print(f" Video pipe       : {'complete frames / no parser lookahead' if LOW_DELAY_DEMUX else 'legacy H.264 parser'}")
     print(f" Input permission : {'Accessibility in macOS System Settings' if IS_MAC else 'administrator' if is_admin() else 'standard user; use Restart as administrator for Task Manager'}")
     print(" Connection blob : appears in the host window when the tunnel is ready")

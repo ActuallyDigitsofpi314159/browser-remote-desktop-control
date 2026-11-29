@@ -417,6 +417,84 @@ MODE_SOURCE = 1
 ERROR_INSUFFICIENT_BUFFER = 122
 
 
+class DpiScaleGet(ctypes.Structure):
+    _fields_ = [("header", DeviceInfoHeader), ("minScaleRel", LONG), ("curScaleRel", LONG),
+                ("maxScaleRel", LONG)]
+
+
+class DpiScaleSet(ctypes.Structure):
+    _fields_ = [("header", DeviceInfoHeader), ("scaleRel", LONG)]
+
+
+# Windows' scale steps; the display-config DPI calls count steps from the
+# display's recommended scale (undocumented, but what Settings itself uses).
+DPI_STEPS = (100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500)
+DPI_GET, DPI_SET = 0xFFFFFFFD, 0xFFFFFFFC  # -3, -4
+
+
+def receiver_scale(screen):
+    """Windows scale (percent) for a receiver, or None to leave it alone.
+
+    Phones and tablets get a scale close to their own, so Windows text is about
+    as big as text in the phone's apps: a 3x iPhone gets 250%. Desktops and
+    Chromebooks keep whatever scale Windows already uses. The receiver can ask
+    for a scale itself ("scale 200" in its terminal).
+    """
+    if not isinstance(screen, dict):
+        return None
+    wanted = screen.get("scale")
+    if type(wanted) in (int, float) and 100 <= wanted <= 500:
+        return min(DPI_STEPS, key=lambda step: abs(step - wanted))
+    ratio = screen.get("dpr")
+    if screen.get("touch") is not True or type(ratio) not in (int, float) or not 1.5 <= ratio <= 6:
+        return None
+    return min(DPI_STEPS, key=lambda step: abs(step - ratio * 80))
+
+
+# MTT reads its resolutions from vdd_settings.xml when the device starts.
+def vdd_settings_path():
+    configured = os.environ.get("DK_VDD_SETTINGS")
+    if configured:
+        return Path(configured)
+    if IS_WINDOWS:
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\MikeTheTech\VirtualDisplayDriver") as key:
+                folder = winreg.QueryValueEx(key, "VDDPATH")[0]
+                if folder:
+                    return Path(folder) / "vdd_settings.xml"
+        except OSError:
+            pass
+    return Path(r"C:\VirtualDisplayDriver\vdd_settings.xml")
+
+
+def add_vdd_resolutions(text, sizes, fps):
+    """Return the settings text with any missing WxH resolutions added, or None."""
+    import re
+    existing = set()
+    for block in re.findall(r"<resolution>(.*?)</resolution>", text, re.S):
+        width = re.search(r"<width>\s*(\d+)\s*</width>", block)
+        height = re.search(r"<height>\s*(\d+)\s*</height>", block)
+        if width and height:
+            existing.add((int(width.group(1)), int(height.group(1))))
+    missing = [size for size in dict.fromkeys(sizes) if size not in existing]
+    if not missing:
+        return None
+    end = re.search(r"([ \t]*)</resolutions>", text)
+    if not end:
+        raise ValueError("vdd_settings.xml has no <resolutions> list")
+    indent = end.group(1)
+    sample = re.search(r"\n([ \t]*)<resolution>", text)
+    item = sample.group(1) if sample else indent + "    "
+    inner = item + (item[len(indent):] or "    ")
+    newline = "\r\n" if "\r\n" in text else "\n"
+    added = "".join(
+        f"{item}<resolution>{newline}{inner}<width>{w}</width>{newline}{inner}<height>{h}</height>"
+        f"{newline}{inner}<refresh_rate>{fps}</refresh_rate>{newline}{item}</resolution>{newline}"
+        for w, h in missing)
+    return text[:end.start()] + added + text[end.start():]
+
+
 def edid_manufacturer(value):
     # Three 5-bit letters, stored big-endian in the EDID.
     value = ((value & 0xFF) << 8) | (value >> 8)
@@ -615,8 +693,73 @@ class WindowsBackend:
                  if info["virtual"] and info["available"]]
         return found
 
+    def ensure_modes(self, mode):
+        """Add the receiver's size, both ways round, to MTT's settings file.
+
+        Returns True if the file changed (MTT reads it when it starts).
+        """
+        try:
+            width, height = int(mode.get("width", 0)), int(mode.get("height", 0))
+            fps = int(mode.get("fps") or 60)
+        except (TypeError, ValueError):
+            return False
+        if width < 320 or height < 200 or width % 2 or height % 2:
+            return False
+        path = vdd_settings_path()
+        try:
+            raw = path.read_bytes()
+            text = raw.decode("utf-8-sig")
+            updated = add_vdd_resolutions(text, [(width, height), (height, width)], fps)
+            if updated is None:
+                return False
+            path.write_bytes((b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b"") +
+                             updated.encode("utf-8"))
+        except (OSError, ValueError, UnicodeError) as exc:
+            log(f"Could not add {width}x{height} to {path}: {exc}")
+            return False
+        log(f"Added {width}x{height} and {height}x{width} to {path}.")
+        return True
+
+    def set_scale(self, gdi_name, percent):
+        """Set Windows' scale for one display. Returns the scale now in use, or None."""
+        self.user32.DisplayConfigSetDeviceInfo.argtypes = [ctypes.c_void_p]
+        self.user32.DisplayConfigSetDeviceInfo.restype = LONG
+        for path, info in self.targets(QDC_ONLY_ACTIVE_PATHS)[0]:
+            if info["gdi"].lower() != str(gdi_name).lower():
+                continue
+            source = path.sourceInfo
+            current = DpiScaleGet()
+            if not self._device_info(current, DPI_GET, source.adapterId, source.id):
+                return None
+            recommended = abs(current.minScaleRel)
+            if recommended >= len(DPI_STEPS):
+                return None
+            highest = min(len(DPI_STEPS) - 1, recommended + current.maxScaleRel)
+            target = max(0, min(highest, DPI_STEPS.index(min(DPI_STEPS, key=lambda s: abs(s - percent)))))
+            now = max(0, min(highest, recommended + current.curScaleRel))
+            if target == now:
+                return DPI_STEPS[now]
+            change = DpiScaleSet()
+            change.header.type = DPI_SET
+            change.header.size = ctypes.sizeof(change)
+            change.header.adapterId = source.adapterId
+            change.header.id = source.id
+            change.scaleRel = target - recommended
+            if self.user32.DisplayConfigSetDeviceInfo(ctypes.byref(change)) != 0:
+                return None
+            log(f"Windows scale on {gdi_name}: {DPI_STEPS[target]}%.")
+            return DPI_STEPS[target]
+        return None
+
     def activate(self, mode):
         found = self.virtual_paths()
+        if mode and self.ensure_modes(mode) and found:
+            # MTT only reads new resolutions when it starts: restart it.
+            try:
+                self.set_device(False)
+                found = []
+            except RuntimeError as exc:
+                log("New resolutions apply after MTT restarts:", exc)
         if not found:
             try:
                 self.set_device(True)
@@ -968,6 +1111,13 @@ def acquire(name, pid=None, process=None, width=None, height=None, fps=None):
 
 def release(name):
     return request("release", name=name, timeout=30, start=False)
+
+
+def set_scale(gdi_name, percent):
+    """Windows scale for one display (needs the signed-in user's session)."""
+    if not IS_WINDOWS:
+        return None
+    return WindowsBackend().set_scale(gdi_name, percent)
 
 
 def status(start=False):

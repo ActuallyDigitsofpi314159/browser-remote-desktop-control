@@ -33,15 +33,6 @@ test('offers preserve default stream settings and authentication', async () => {
   assert.equal(client.context.signalingAbort, null);
 });
 
-test('standard playback is sent when the receiver chose it', async () => {
-  const client = signaling(async (url, options) => {
-    assert.equal(JSON.parse(options.body).playback, 'standard');
-    return Response.json({sdp:'answer-sdp',type:'answer'});
-  });
-  await client.context.postOffer('https://example.com', 'test-proof',
-    {localDescription: {sdp: 'test-sdp', type: 'offer'}, dkPlayback: 'standard'}, {width: 1280, height: 720});
-});
-
 test('rejected proofs and invalid offers give actionable errors', async () => {
   const rejected = signaling(async () => Response.json({error:'Invalid connection code'}, {status:403}));
   await assert.rejects(rejected.offer(), /Copy a fresh connection blob/);

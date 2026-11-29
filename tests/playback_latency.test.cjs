@@ -32,36 +32,97 @@ test('rejected modern buffer hints still allow the legacy hint', () => {
   assert.equal(context.receiverHint, 'legacy 0 ms');
 });
 
-function connectContext(fastPreferred, onPeer) {
+function peerContext(onPeer, extra = {}) {
   class Peer {
     constructor(config) { this.config = config; this.kinds = []; onPeer(this); }
     addTransceiver(kind, options) { this.kinds.push([kind, options.direction]); return {receiver:{}}; }
     createDataChannel(label, options) { return {label, options}; }
     createOffer() { return new Promise(()=>{}); }
   }
-  const context = vm.createContext({performance,RTCPeerConnection:Peer,
+  const context = vm.createContext(Object.assign({performance,RTCPeerConnection:Peer,URL,Date,Array,
     ui:{invite:{value:'test'},network:{value:'stable'},host:{},secret:{}},
     decodeConnectionLink:()=>({host:'https://example.com',hostname:'example.com',proof:'test',link:'test'}),
     controllerScreen:()=>({width:1280,height:720}),prepareAudio(){},cleanup(){},save(){},put(){},
-    setTimeout:()=>1,gameMouse:false,soundEnabled:true,fastPreferred});
-  vm.runInContext(source('function playbackMode(', 'function playbackUi('), context);
+    setTimeout:()=>1,clearTimeout(){},gameMouse:false,soundEnabled:true,pc:null,wantConnection:false,
+    connectAttempt:0,iceServers:null,turnAvailable:false,relaySmoothing:null}, extra));
   vm.runInContext(source('function connect(', 'function scheduleDisconnectedRecovery('), context);
   return context;
 }
 
-test('fast playback uses the browser decoder with no encoded-frame transform', () => {
+test('the receiver uses the browser decoder with no encoded-frame transform', async () => {
   let peer;
-  connectContext(true, value => { peer = value; }).connect(true);
-  assert.equal(peer.dkPlayback, 'fast');
+  peerContext(value => { peer = value; }).connect(true);
+  await new Promise(setImmediate);
   assert.equal('encodedInsertableStreams' in peer.config, false);
   assert.deepEqual(peer.kinds, [['video', 'recvonly'], ['audio', 'recvonly']]);
-  assert.equal(peer.transform, undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(peer.config.iceServers)), [{urls:'stun:stun.cloudflare.com:3478'}]);
 });
 
-test('standard playback is recorded on the peer for the offer', () => {
+test('TURN relay logins from the host are used for the peer', async () => {
+  let peer, request;
+  const relay = [{urls:['stun:stun.cloudflare.com:3478']},{urls:['turn:turn.cloudflare.com:3478?transport=udp'],username:'u',credential:'c'}];
+  const fetch = async (url, options) => { request = [url, options]; return Response.json({iceServers:relay, relay:true}); };
+  const context = peerContext(value => { peer = value; }, {fetch, AbortController});
+  context.connect(true);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(request[0], 'https://example.com/ice');
+  assert.equal(request[1].headers['X-Remote-Secret'], 'test');
+  assert.deepEqual(JSON.parse(JSON.stringify(peer.config.iceServers)), relay);
+  assert.equal(context.turnAvailable, true);
+});
+
+test('an older host without /ice falls back to STUN', async () => {
   let peer;
-  connectContext(false, value => { peer = value; }).connect(true);
-  assert.equal(peer.dkPlayback, 'standard');
+  const context = peerContext(value => { peer = value; }, {fetch: async () => new Response('', {status:404}), AbortController});
+  context.connect(true);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(JSON.parse(JSON.stringify(peer.config.iceServers)), [{urls:'stun:stun.cloudflare.com:3478'}]);
+  assert.equal(context.turnAvailable, false);
+});
+
+test('a cancelled connection does not start a peer after the relay lookup', async () => {
+  let peers = 0;
+  let release;
+  const context = peerContext(() => { peers++; }, {AbortController,
+    fetch: () => new Promise(resolve => { release = () => resolve(Response.json({iceServers:[], relay:false})); })});
+  context.connect(true);
+  await new Promise(setImmediate);
+  context.wantConnection = false;
+  release();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(peers, 0);
+});
+
+test('fingers become numbered touch contacts and end with up or cancel', () => {
+  const sent = [];
+  const context = vm.createContext({Array, Object, control:{readyState:'open'}, touchSlots:{}, touchStates:{},
+    sendControl: message => sent.push(JSON.parse(JSON.stringify(message))),
+    pointerPosition: touch => ({x:touch.clientX/100, y:touch.clientY/100})});
+  vm.runInContext(source('function touchSlot(', 'ui.stage.addEventListener("touchstart"'), context);
+  const event = touches => ({cancelable:true, defaultPrevented:false, preventDefault(){this.defaultPrevented=true;}, changedTouches:touches});
+  const first = event([{identifier:41, clientX:10, clientY:20}]);
+  context.sendTouches(first, null);
+  assert.equal(first.defaultPrevented, true, 'stops iOS from also sending mouse clicks');
+  context.sendTouches(event([{identifier:77, clientX:50, clientY:50}]), null);
+  context.sendTouches(event([{identifier:41, clientX:12, clientY:22}]), null);
+  context.sendTouches(event([{identifier:41, clientX:12, clientY:22}]), 'up');
+  context.sendTouches(event([{identifier:90, clientX:1, clientY:1}]), null);
+  context.sendTouches(event([{identifier:77, clientX:50, clientY:50}]), 'cancel');
+  assert.deepEqual(sent.map(m => m.points.map(p => [p.id, p.state])), [
+    [[0,'down']], [[1,'down']], [[0,'move']], [[0,'up']], [[0,'down']], [[1,'cancel']]]);
+  assert.deepEqual(sent[2].points[0], {id:0, x:.12, y:.22, state:'move'});
+  assert.deepEqual(JSON.parse(JSON.stringify(context.touchSlots)), {90:0});
+});
+
+test('phones report their screen in the current orientation, with touch details', () => {
+  const run = (innerWidth, innerHeight, scale) => {
+    const context = vm.createContext({Math, touchDevice:true, windowsScale:scale,
+      window:{devicePixelRatio:3, innerWidth, innerHeight, screen:{width:402, height:874}}});
+    vm.runInContext(source('function controllerScreen(', 'function updateReceiverPixels('), context);
+    return JSON.parse(JSON.stringify(context.controllerScreen()));
+  };
+  assert.deepEqual(run(402, 800, null), {width:1206, height:2622, touch:true, dpr:3});
+  assert.deepEqual(run(874, 380, 200), {width:2622, height:1206, touch:true, dpr:3, scale:200});
 });
 
 test('playback mode no longer depends on WebCodecs or encoded streams', () => {

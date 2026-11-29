@@ -41,11 +41,23 @@ For a virtual screen, follow the Mac instructions below. Enter its **Mac screen 
 
 1. Open `remote_client_low_latency.html` on the receiving device. The black terminal stays in the current tab and starts with **Welcome!**. There are no setup buttons.
 2. Copy the single **Connection blob** from the Python host window and paste it into the terminal prompt. Pasting automatically opens an `about:blank` tab titled **Loading...**, unpacks the blob, and starts connecting. Legacy connection links still work. If popups are blocked, allow popups for the receiver and type `connect` or paste again.
-3. Type commands and press Enter: `s` toggles sound, `a` chooses adaptive bandwidth, and `q` or `stable` chooses stable quality. Defaults are sound on, stable quality, and fast playback; saved bandwidth and playback preferences are respected. `help` lists all commands, `status` shows settings, and `cancel` stops connection attempts and automatic retries.
+3. Type commands and press Enter: `s` toggles sound, `a` chooses adaptive bandwidth, and `q` or `stable` chooses stable quality. Defaults are sound on and stable quality; a saved bandwidth preference is respected. `help` lists all commands, `status` shows settings, and `cancel` stops connection attempts and automatic retries.
 4. Enter `es <blob>` to estimate latency without starting a stream. It runs one warm-up and five timed HTTP health requests, then reports median/best/worst round-trip time and a rough half-RTT estimate. These samples include tunnel and host processing, do not validate the access proof, and do not measure the WebRTC media route or input-to-screen latency. Pasting a complete `es <blob>` command also runs it immediately.
 5. The connection terminal records decoding, host address, receiver settings, ICE candidates, signaling timing, build versions, peer state, and incoming tracks. Errors include host/tunnel/network checks and retry information. The terminal gives way to the stream when video starts playing. Hold **Alt for half a second** to show or hide the controls menu; **Diagnostics** shows stream and latency details.
 
-Treat the connection blob or legacy link as a password: it contains the tunnel address and access proof. The blob uses zlib compression and URL-safe base64; compression does not encrypt it. The proof is checked by the host before WebRTC setup. The tunnel carries signaling; media uses the WebRTC network path. Networks that block direct UDP may need ICE/TURN configuration, which this repository does not provide.
+Treat the connection blob or legacy link as a password: it contains the tunnel address and access proof. The blob uses zlib compression and URL-safe base64; compression does not encrypt it. The proof is checked by the host before WebRTC setup. The tunnel carries signaling; media uses the WebRTC network path. If the two networks cannot connect peer-to-peer, see [Connecting from anywhere](#connecting-from-anywhere-turn-relay).
+
+### iPhone, iPad or Android phone
+
+Phones and tablets get Windows as a touchscreen, sized and turned to match the device.
+
+1. On the phone, open the host's address (the connection link, for example `https://remote.example.com/#dk1.…`) in Safari or Chrome. On a touch screen the stream opens in the same tab, and a link with the access code connects right away. Pasting the blob into the terminal also works.
+2. **iPhone: tap Share → Add to Home Screen.** Opened from the Home Screen, DK Remote fills the whole screen; in a Safari tab the toolbars take some of it. iPhone Safari has no fullscreen button for web pages.
+3. Your fingers are a Windows touchscreen: tap to click, drag, long-press for right-click, and two-finger scroll and pinch where apps support them. Windows shows its touch circles. Tap **⋮** at the right edge for the controls.
+4. Turning the phone reconnects in a few seconds at the new orientation.
+5. For text, use the Windows touch keyboard: **Settings → Time & language → Typing → Touch keyboard → Show the touch keyboard: Always** (Windows 11), or tap the keyboard icon in the taskbar.
+
+Matching the phone's size and orientation needs the virtual display (**Capture display: virtual** or **virtual-auto**, below). With **virtual-auto**, the display manager adds the phone's size, in both orientations, to MTT's resolution list the first time, so nothing has to be added by hand. A physical monitor is fitted to the phone instead, with black bars. Windows scaling on the virtual display is set so text is readable on a phone (250% on a 3× iPhone, 150% on a 2× screen). Type `scale 200` in the receiver terminal for smaller text and more room, or `scale auto` to go back. Desktops and Chromebooks keep the scale Windows already uses.
 
 ## Display size and picture quality
 
@@ -104,9 +116,9 @@ macOS does not offer the Windows WASAPI speaker loopback used by this host. To s
 
 ## Latency and image quality
 
-There is no single fixed “theoretical minimum” for an interactive stream. Capture scheduling, hardware encode and decode, network RTT/jitter, browser buffering, and display refresh each add time. Removing all buffering can cause stalls and lost frames; pushing compression harder can lower image quality. DK Remote uses native host capture, hardware H.264, no B frames, short host queues, low delay muxing, and fast WebCodecs playback where supported. **Stable quality** keeps the configured bitrate budget; **Adaptive bandwidth** can reduce it when the network cannot sustain it. For the cleanest picture, use **Sharp** in the host window and **Stable quality** in the browser.
+There is no single fixed “theoretical minimum” for an interactive stream. Capture scheduling, hardware encode and decode, network RTT/jitter, browser buffering, and display refresh each add time. Removing all buffering can cause stalls and lost frames; pushing compression harder can lower image quality. DK Remote uses native host capture, hardware H.264, no B frames, short host queues, low delay muxing, and zero-delay browser playback. **Stable quality** keeps the configured bitrate budget; **Adaptive bandwidth** can reduce it when the network cannot sustain it. For the cleanest picture, use **Sharp** in the host window and **Stable quality** in the browser.
 
-**Fast playback** (the default) asks the browser for a zero playout delay. The browser's own WebRTC decoder shows each frame as soon as it is decoded, with no jitter smoothing, and the host encodes with its lowest-latency settings: single-pass NVENC, AMF *speed*, QSV *veryfast*. **Standard playback** lets the browser smooth up to 40 ms of network jitter (`DK_PLAYOUT_MAX_MS` overrides it) and keeps the higher-quality encoder settings. Fast playback can show small stutters on a jittery network; standard playback trades a little delay for smoothness. The **Playback** control switches modes and remembers your choice. Receiver buffering hints request 0 ms for video and 20 ms for audio. The zero-delay request is supported by Chrome and Edge; other browsers use their normal buffering.
+Playback asks the browser for a zero playout delay. The browser's own WebRTC decoder shows each frame as soon as it is decoded, with no jitter smoothing, and the host encodes with its lowest-latency settings: single-pass NVENC, AMF *speed*, QSV *veryfast*. There used to be a **Standard playback** mode with up to 40 ms of smoothing and slower encoder settings; it is gone, because fast playback now matches or beats it. The one case where smoothing still helps is a stream going through a TURN relay, which adds jitter: then the receiver asks for up to 40 ms automatically (`DK_PLAYOUT_MAX_MS` changes it), and **Diagnostics → Playback** says so. Receiver buffering hints request 0 ms for video and 20 ms for audio. The zero-delay request is supported by Chrome and Edge; other browsers use their normal buffering.
 
 Earlier builds' fast playback decoded frames in a worker with WebCodecs. Chrome hands those frames over before checking that the frames they depend on have arrived. After packet loss, frames were decoded out of order or with gaps, which caused the corruption, freezes and fallbacks. Fast playback now uses the browser decoder, which waits for complete frames.
 
@@ -122,9 +134,9 @@ $env:DK_BITRATE='30M'; $env:DK_MAXRATE='40M'  # Windows PowerShell
 DK_BITRATE=30M DK_MAXRATE=40M ./start_mac.command  # macOS
 ```
 
-Increase both while watching **Diagnostics** for packet loss, bitrate, dropped frames, and RTT. Set `DK_FPS` no higher than the selected display's refresh rate or the receiver's display rate. For the shortest network path on a trusted LAN, start the host with `DK_BIND_HOST=0.0.0.0`. To make a LAN connection link, run `.\.venv\Scripts\python.exe -c "import remote_host; h='192.168.1.2:8765'; print('http://'+h+'/#'+remote_host.connection_code(h))"` on Windows or replace the interpreter with `./.venv/bin/python` on macOS. Replace the sample IP with the host's LAN IP. Firewall access may be needed. The cloudflared link is convenient across networks but does not guarantee a direct or low RTT media path. Browser WebCodecs and fast playback depend on browser support and secure context; compare **Playback: standard** and **Playback: fast** on the receiver.
+Increase both while watching **Diagnostics** for packet loss, bitrate, dropped frames, and RTT. Set `DK_FPS` no higher than the selected display's refresh rate or the receiver's display rate. For the shortest network path on a trusted LAN, start the host with `DK_BIND_HOST=0.0.0.0`. To make a LAN connection link, run `.\.venv\Scripts\python.exe -c "import remote_host; h='192.168.1.2:8765'; print('http://'+h+'/#'+remote_host.connection_code(h))"` on Windows or replace the interpreter with `./.venv/bin/python` on macOS. Replace the sample IP with the host's LAN IP. Firewall access may be needed. The cloudflared link is convenient across networks but does not guarantee a direct or low RTT media path. Zero-delay playback depends on browser support.
 
-Diagnostics shows **Network RTT (ICE)** separately from **Control channel RTT**, which measures ping replies through the host application. Compare both when investigating unexpectedly high RTT, including on a home network. **Receive → display** uses the browser's own timing in both playback modes, so the two modes can be compared directly. Diagnostics cannot directly measure capture and encode or true input-to-pixel latency; that needs an external high-speed camera or similar timing setup. The practical goal is the lowest measured latency at a resolution and bitrate the connection holds without visible quality loss or frame drops.
+Diagnostics shows **Network RTT (ICE)** separately from **Control channel RTT**, which measures ping replies through the host application. Compare both when investigating unexpectedly high RTT, including on a home network. **Receive → display** uses the browser's own timing. Diagnostics cannot directly measure capture and encode or true input-to-pixel latency; that needs an external high-speed camera or similar timing setup. The practical goal is the lowest measured latency at a resolution and bitrate the connection holds without visible quality loss or frame drops.
 
 ### Keeping the tunnel up
 
@@ -158,9 +170,19 @@ The relay carries only connection setup. Video still goes directly between the d
 
 The connection blob then stays the same across tunnel and host restarts. `DK_TUNNEL_PROTOCOL=http2` forces HTTP/2 from the start.
 
-### Relays and your own server
+### Connecting from anywhere (TURN relay)
 
-The tunnel carries only the one-time connection setup. Video, audio and input already travel directly between the two devices over WebRTC (peer to peer, found with STUN). Sending them through a Raspberry Pi or your own web server would add a hop, so it would not lower latency. It only helps when the two networks cannot reach each other directly, which a TURN relay would fix. Your own server is still useful as a stable tunnel hostname (above).
+The tunnel carries only the one-time connection setup. Video, audio and input travel directly between the two devices over WebRTC (peer to peer, found with STUN). Some networks can't connect directly to each other, mostly phones on mobile data and strict school or hotel Wi-Fi. The receiver then says **ICE failed**. A TURN relay fixes that: the stream goes through the relay, but only when direct fails, so home and LAN streams stay direct.
+
+**Optional upgrade, with Cloudflare's TURN service** (1,000 GB a month free, then $0.05 per GB; a 60 fps stream uses roughly 5–9 GB an hour, and only relayed streams count):
+
+1. In the Cloudflare dashboard, open **Realtime** (it may still be called **Calls**) → **TURN Server** → **Create**. Keep the page with the **Turn Token ID** and **API Token** open.
+2. In the DK Remote folder on the PC, run `powershell -NoProfile -ExecutionPolicy Bypass -File .\setup_turn.ps1` and paste the two values. It checks them with Cloudflare and saves `remote_turn.json`, which is ignored by git. Keep it private.
+3. Restart DK Remote. The host window shows **TURN relay: Cloudflare TURN**. Receivers get short-lived relay logins from the host (the API token never leaves the PC). **Diagnostics → Connection path** shows `relay` when a stream uses it.
+
+Any other TURN server works too: put `{"iceServers": [{"urls": ["turn:turn.example.com:3478"], "username": "…", "credential": "…"}]}` in `remote_turn.json`.
+
+**Why not the Raspberry Pi?** The Pi sits behind the same home router as the PC, so a phone on mobile data can't reach it any better than it reaches the PC. It could only relay with ports forwarded on the router to a TURN server on the Pi, and the stream would then cross your home upload twice. Cloudflare's relay needs no router changes and runs close to both ends. The Pi stays useful as the tunnel's backup connector (above), which carries connection setup while the PC's own connection is down.
 
 ## Troubleshooting
 
@@ -171,9 +193,11 @@ The tunnel carries only the one-time connection setup. Video, audio and input al
 - **Mac: picture is scaled:** Read the native pixel size in the host window and select a matching mode for sharper text. HiDPI “looks like” values are not the native pixel count.
 - **Mac: blank or black capture / input ignored:** Grant Screen & System Audio Recording and Accessibility in Privacy & Security to Terminal, Python, and FFmpeg as listed, then restart the host/Terminal.
 - **Encoder failed:** Check `ffmpeg -hide_banner -encoders` for `h264_nvenc`, `h264_amf`, `h264_mf`, `h264_qsv`, or `h264_videotoolbox`. Update the GPU driver or FFmpeg. The host logs each attempt and rejects software fallback.
-- **Connection fails after signaling:** Check that both devices permit WebRTC UDP and STUN. The tunnel only carries signaling; this build has no TURN relay.
+- **Connection fails after signaling (ICE failed):** the networks could not connect peer-to-peer. Set up the [TURN relay](#connecting-from-anywhere-turn-relay). The tunnel only carries signaling.
+- **Phone shows black bars or the wrong orientation:** use Capture display **virtual-auto** (or **virtual** with the phone's size added in MTT), and open DK Remote from the Home Screen.
+- **Touch does nothing in one app:** apps running as administrator only accept touch from a host that also runs as administrator.
 - **Physical monitors stay off:** press **Ctrl+Alt+Shift+F12**, or restart the PC; see `%ProgramData%\DKRemote\display\manager.log`.
 - **virtual-auto cannot find MTT:** check that the driver shows in Device Manager under Display adapters, and run `display_manager.py status` from this folder.
-- **Choppy video:** Check Diagnostics for lost packets, queue skips, bitrate, and decode time. Try the direct LAN path, lower `DK_BITRATE`/`DK_MAXRATE` if the network is saturated, or compare receiver playback modes. Lowering bitrate can reduce image quality.
+- **Choppy video:** Check Diagnostics for lost packets, queue skips, bitrate, and decode time. Try the direct LAN path, or lower `DK_BITRATE`/`DK_MAXRATE` if the network is saturated. Lowering bitrate can reduce image quality.
 
 The host keeps its underlying secret in `remote_secret.txt` and UI choices, including the Windows display choice, in `remote_settings.json`. Keep the secret and every connection link private. Python packages install into `.venv` in this folder.

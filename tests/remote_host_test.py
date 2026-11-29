@@ -4,6 +4,7 @@ The media packages are replaced by stubs, and a copy of the host is imported
 from a temporary folder so its secret file is not written into the checkout.
 """
 import asyncio
+import ctypes
 import importlib.util
 import json
 import os
@@ -114,6 +115,139 @@ class FastPlayback(unittest.TestCase):
                 self.assertEqual(command[command.index("-bf") + 1], "0")
         finally:
             rh.IS_MAC, rh.FFMPEG_EXE = saved
+
+
+class Touch(unittest.TestCase):
+    def setUp(self):
+        self.frames = []
+        self.touch = rh.TouchInput({"bounds": (100, 0, 1306, 2622)},
+                                   inject=lambda contacts: self.frames.append(list(contacts)))
+
+    def test_fingers_map_to_the_streamed_display(self):
+        self.touch.frame([{"id": 0, "x": 0, "y": 0, "state": "down"}])
+        self.touch.frame([{"id": 0, "x": 1, "y": 1, "state": "move"}])
+        self.assertEqual(self.frames, [[(0, (100, 0), "down")], [(0, (1305, 2621), "move")]])
+
+    def test_every_touching_finger_is_in_each_frame(self):
+        self.touch.frame([{"id": 0, "x": .5, "y": .5, "state": "down"}])
+        self.touch.frame([{"id": 1, "x": .1, "y": .1, "state": "down"}])
+        self.touch.frame([{"id": 0, "x": .5, "y": .5, "state": "up"}])
+        self.assertEqual([[(i, state) for i, _p, state in f] for f in self.frames],
+                         [[(0, "down")], [(1, "down"), (0, "move")], [(0, "up"), (1, "move")]])
+        self.assertEqual(list(self.touch.active), [1])
+
+    def test_bad_points_are_ignored_and_release_cancels(self):
+        self.touch.frame([{"id": 12, "x": 0, "y": 0, "state": "down"}, {"id": 1, "state": "wave"}, "x"])
+        self.assertEqual(self.frames, [])
+        self.touch.frame([{"id": 3, "x": .2, "y": .2, "state": "move"}])  # A missed down.
+        self.assertEqual(self.frames[-1][0][2], "down")
+        self.touch.release_all()
+        self.assertEqual(self.frames[-1][0][2], "cancel")
+        self.assertEqual(self.touch.active, {})
+
+    def test_held_fingers_are_repeated(self):
+        self.touch.HOLD_REPEAT = 0.02
+
+        async def scenario():
+            self.touch.frame([{"id": 0, "x": .5, "y": .5, "state": "down"}])
+            await asyncio.sleep(0.1)
+            self.touch.frame([{"id": 0, "x": .5, "y": .5, "state": "up"}])
+            count = len(self.frames)
+            await asyncio.sleep(0.06)
+            return count
+
+        count = asyncio.run(scenario())
+        self.assertGreaterEqual(count, 4, "a long press keeps the contact alive")
+        self.assertEqual(len(self.frames), count, "nothing is repeated after the finger lifts")
+
+    def test_windows_structure_size(self):
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            self.assertEqual(ctypes.sizeof(rh.PointerTouchInfo), 144)
+
+
+class Channel:
+    readyState = "open"
+
+    def __init__(self):
+        self.sent = []
+
+    def send(self, data):
+        self.sent.append(json.loads(data))
+
+
+class Smoothing(unittest.TestCase):
+    def test_relayed_paths_get_jitter_smoothing(self):
+        playout = rh.LowDelayExtensions(None, 0)
+        rh.handle_control_message(Channel(), json.dumps({"type": "smoothing", "relay": True}), playout=playout)
+        self.assertEqual(playout.max_ms, rh.PLAYOUT_MAX_MS)
+        rh.handle_control_message(Channel(), json.dumps({"type": "smoothing", "relay": False}), playout=playout)
+        self.assertEqual(playout.max_ms, 0)
+
+    def test_touch_messages_reach_the_session(self):
+        state = rh.HostInputState()
+        frames = []
+        state.touch = rh.TouchInput({"bounds": (0, 0, 100, 100)}, inject=frames.append)
+        rh.handle_control_message(Channel(), json.dumps(
+            {"type": "touch", "points": [{"id": 0, "x": .5, "y": .5, "state": "down"}]}), input_state=state)
+        self.assertEqual(frames, [[(0, (50, 50), "down")]])
+
+
+class Relay(unittest.TestCase):
+    def setUp(self):
+        self.saved = rh.TURN_FILE
+        rh.TURN_FILE = Path(tempfile.mkdtemp()) / "remote_turn.json"
+
+    def tearDown(self):
+        rh.TURN_FILE = self.saved
+
+    def test_settings(self):
+        self.assertIsNone(rh.load_turn_config())
+        self.assertFalse(rh.turn_configured())
+        rh.TURN_FILE.write_bytes(b"\xef\xbb\xbf" + json.dumps(
+            {"cloudflareKeyId": "a" * 32, "cloudflareApiToken": "secret"}).encode())
+        self.assertEqual(rh.load_turn_config(), {"cloudflare": ("a" * 32, "secret")})
+        self.assertEqual(rh.turn_summary(), "Cloudflare TURN")
+        rh.TURN_FILE.write_text(json.dumps({"cloudflareKeyId": "a" * 32}))
+        with self.assertRaises(ValueError):
+            rh.load_turn_config()
+        self.assertFalse(rh.turn_configured())
+        rh.TURN_FILE.write_text(json.dumps({"iceServers": [
+            {"urls": "turn:pi.example.com:3478", "username": "u", "credential": "c"}]}))
+        self.assertEqual(rh.load_turn_config(), {"static": [
+            {"urls": ["turn:pi.example.com:3478"], "username": "u", "credential": "c"}]})
+
+    def test_cloudflare_logins_skip_port_53(self):
+        seen = {}
+
+        class Reply:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return json.dumps({"iceServers": [
+                    {"urls": ["stun:stun.cloudflare.com:3478", "stun:stun.cloudflare.com:53"]},
+                    {"urls": ["turn:turn.cloudflare.com:3478?transport=udp",
+                              "turn:turn.cloudflare.com:53?transport=udp",
+                              "turns:turn.cloudflare.com:443?transport=tcp"],
+                     "username": "u", "credential": "c"}]}).encode()
+
+        def opener(request, timeout):
+            seen["url"], seen["auth"] = request.full_url, request.headers["Authorization"]
+            seen["body"] = json.loads(request.data)
+            return Reply()
+
+        servers = rh.fetch_cloudflare_ice("k" * 32, "token", opener=opener)
+        self.assertEqual(seen["url"], "https://rtc.live.cloudflare.com/v1/turn/keys/" + "k" * 32 +
+                         "/credentials/generate-ice-servers")
+        self.assertEqual(seen["auth"], "Bearer token")
+        self.assertEqual(seen["body"], {"ttl": rh.TURN_TTL})
+        self.assertEqual(servers, [{"urls": ["stun:stun.cloudflare.com:3478"]},
+                                   {"urls": ["turn:turn.cloudflare.com:3478?transport=udp",
+                                             "turns:turn.cloudflare.com:443?transport=tcp"],
+                                    "username": "u", "credential": "c"}])
 
 
 class Tunnel(unittest.TestCase):

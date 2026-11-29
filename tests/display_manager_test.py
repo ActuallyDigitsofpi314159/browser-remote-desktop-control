@@ -242,5 +242,34 @@ class WindowsStructures(unittest.TestCase):
         self.assertEqual(dm.edid_manufacturer(0x9436), "MTT")
 
 
+
+class PhoneModes(unittest.TestCase):
+    SETTINGS = ("<vdd_settings>\r\n  <resolutions>\r\n    <resolution>\r\n      <width>1920</width>\r\n"
+                "      <height>1080</height>\r\n      <refresh_rate>60</refresh_rate>\r\n    </resolution>\r\n"
+                "  </resolutions>\r\n</vdd_settings>\r\n")
+
+    def test_missing_sizes_are_added_in_the_file_style(self):
+        text = dm.add_vdd_resolutions(self.SETTINGS, [(1206, 2622), (2622, 1206), (1920, 1080)], 60)
+        self.assertIn("    <resolution>\r\n      <width>1206</width>\r\n      <height>2622</height>\r\n"
+                      "      <refresh_rate>60</refresh_rate>\r\n    </resolution>\r\n", text)
+        self.assertEqual(text.count("<resolution>"), 3)
+        self.assertTrue(text.endswith("  </resolutions>\r\n</vdd_settings>\r\n"))
+        self.assertIsNone(dm.add_vdd_resolutions(text, [(2622, 1206)], 60))
+        with self.assertRaises(ValueError):
+            dm.add_vdd_resolutions("<vdd_settings/>", [(800, 600)], 60)
+
+    def test_phones_get_a_readable_windows_scale(self):
+        self.assertEqual(dm.receiver_scale({"touch": True, "dpr": 3}), 250)
+        self.assertEqual(dm.receiver_scale({"touch": True, "dpr": 2}), 150)
+        self.assertEqual(dm.receiver_scale({"touch": True, "dpr": 3, "scale": 210}), 200)
+        self.assertIsNone(dm.receiver_scale({"dpr": 2}), "desktops keep their scale")
+        self.assertIsNone(dm.receiver_scale({"touch": True, "dpr": 1}))
+        self.assertIsNone(dm.receiver_scale(None))
+
+    def test_dpi_structures(self):
+        self.assertEqual(ctypes.sizeof(dm.DpiScaleGet), 32)
+        self.assertEqual(ctypes.sizeof(dm.DpiScaleSet), 24)
+
+
 if __name__ == "__main__":
     unittest.main()
