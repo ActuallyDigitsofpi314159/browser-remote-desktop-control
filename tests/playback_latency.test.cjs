@@ -121,12 +121,12 @@ test('phones report their screen in the current orientation, with touch details'
     vm.runInContext(source('function controllerScreen(', 'function updateReceiverPixels('), context);
     return JSON.parse(JSON.stringify(context.controllerScreen()));
   };
-  assert.deepEqual(run(402, 800, null), {width:1206, height:2622, touch:true, dpr:3});
-  assert.deepEqual(run(874, 380, 200), {width:2622, height:1206, touch:true, dpr:3, scale:200});
+  assert.deepEqual(run(402, 800, null), {width:1206, height:2622, touch:true, dpr:3, modes:[[1206,2622],[2622,1206]]});
+  assert.deepEqual(run(874, 380, 200), {width:2622, height:1206, touch:true, dpr:3, scale:200, modes:[[1206,2622],[2622,1206]]});
   const homeScreen = vm.createContext({Math, touchDevice:true, windowsScale:null,
     window:{devicePixelRatio:3, innerWidth:402, innerHeight:812, navigator:{standalone:true}, screen:{width:402, height:874}}});
   vm.runInContext(source('function controllerScreen(', 'function updateReceiverPixels('), homeScreen);
-  assert.deepEqual(JSON.parse(JSON.stringify(homeScreen.controllerScreen())), {width:1206, height:2436, touch:true, dpr:3},
+  assert.deepEqual(JSON.parse(JSON.stringify(homeScreen.controllerScreen())), {width:1206, height:2436, touch:true, dpr:3, modes:[[1206,2622],[2622,1206]]},
     'from the Home Screen, the area below the status bar');
 });
 
@@ -163,4 +163,23 @@ test('a stream gesture retries suspended audio without waiting for an autoplay r
   assert.equal(attached, 1);
   context.unlockAudioFromGesture();
   assert.equal(resumes, 1);
+});
+
+test('the page, its script and the Python host share one build number', () => {
+  const meta = /name="dk-remote-build" content="([\d.]+)"/.exec(html)[1];
+  assert.equal(/var CLIENT_BUILD="([\d.]+)"/.exec(html)[1], meta);
+  const host = fs.readFileSync(path.join(__dirname, '..', 'remote_host.py'), 'utf8');
+  assert.equal(/BUILD_VERSION = "([\d.]+)"/.exec(host)[1], meta);
+});
+
+test('a page opened from a web address connects in its own tab', () => {
+  const run = (protocol, framed) => {
+    const window = {}; window.self = window; window.top = framed ? {} : window;
+    const context = vm.createContext({touchDevice:false, window, location:{href:protocol + '//x/', protocol}});
+    vm.runInContext(source('function needsNewTab(', 'function openConnection('), context);
+    return context.needsNewTab();
+  };
+  assert.equal(run('https:', false), false);
+  assert.equal(run('https:', true), true, 'inside an editor preview');
+  assert.equal(run('file:', false), true);
 });

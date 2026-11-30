@@ -19,9 +19,22 @@
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 
-$keyId = (Read-Host 'TURN key ID (Turn Token ID)').Trim()
-if ($keyId -notmatch '^[A-Za-z0-9]{16,64}$') { throw 'That does not look like a TURN key ID.' }
-$secure = Read-Host 'TURN key API token (hidden)' -AsSecureString
+Write-Host ''
+Write-Host 'DK Remote: Cloudflare relay setup (about 3 minutes, free)' -ForegroundColor Cyan
+Write-Host ''
+Write-Host '  1. A browser tab opens on Cloudflare. Sign up (or log in).'
+Write-Host '     Running DASH Parkour on Cloudflare too? Use a different account here.'
+Write-Host '  2. In the menu on the left: Realtime > TURN Server > Create.'
+Write-Host '     (If you cannot find it, type "TURN" in the search box at the top.)'
+Write-Host '     Name it DK Remote and press Create.'
+Write-Host '  3. Cloudflare shows two values. Copy each one and paste it below.'
+Write-Host '     The token is shown only once, so paste it before closing the page.'
+Write-Host ''
+Start-Process 'https://dash.cloudflare.com/?to=/:account/realtime/turn'
+Read-Host 'Press Enter here once Cloudflare shows the two values' | Out-Null
+$keyId = (Read-Host 'Paste the "Turn Token ID"').Trim()
+if ($keyId -notmatch '^[A-Za-z0-9]{16,64}$') { throw 'That does not look like a Turn Token ID (letters and numbers only). Run this again and paste the first value.' }
+$secure = Read-Host 'Paste the "API Token" (it stays hidden as you paste)' -AsSecureString
 $token = [Runtime.InteropServices.Marshal]::PtrToStringBSTR(
     [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)).Trim()
 if (-not $token) { throw 'No API token given.' }
@@ -33,7 +46,7 @@ $uri = "https://rtc.live.cloudflare.com/v1/turn/keys/$keyId/credentials/generate
 try {
     $reply = Invoke-RestMethod -Method Post -Uri $uri -Headers $headers -Body $body -ContentType 'application/json'
 } catch {
-    throw "Cloudflare refused the key: $($_.Exception.Message)"
+    throw "Cloudflare did not accept those two values ($($_.Exception.Message)). Run this again and paste them again."
 }
 if (-not $reply.iceServers) { throw 'Cloudflare answered without relay servers.' }
 

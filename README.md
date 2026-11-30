@@ -44,18 +44,20 @@ The host window shows a **Connection blob**. Treat it like a password: it contai
 ### 2. Connect
 
 1. Open `remote_client_low_latency.html` on the receiving device, or open the host's address in a browser (the host serves the page itself).
-2. Paste the connection blob at the prompt. On a computer, the stream opens in a new tab titled **Loading...** (allow pop-ups if asked). On a phone or tablet it opens in the same tab.
-3. Hold **Alt** for half a second to show the controls (on touch screens, tap **⋮** at the right edge). **Diagnostics** shows the connection path, latency, frame rate and bitrate.
+2. Paste the connection blob into **Connection code** and press **Connect**. The page remembers it, so next time just press **Connect**.
+   - Opened from a web address (such as the host's own address), the stream plays in the same tab, fullscreen on a computer.
+   - Opened inside an HTML editor's preview or from a local file, it opens a new tab titled **Loading...** (allow pop-ups if asked).
+3. Open the menu with **⋮** at the top right (on touch screens, at the right edge). **Diagnostics** in the menu shows the connection path, latency, frame rate and bitrate.
 
-Commands at the prompt: `s` toggles sound, `a` adaptive bandwidth, `q` stable quality, `es <blob>` measures latency without streaming, `status`, `cancel` and `help`.
+**Settings** on the connect page has sound, bandwidth (stable or adaptive), Windows text size for phones, a connection speed test, and **Show the ⋮ menu button**. With the button off, open the menu by holding **Alt** for half a second, or by touching the screen with four fingers.
 
 ## Phones and tablets
 
 On an iPhone, iPad or Android device, Windows behaves like a touchscreen. The stream matches the device's resolution and turns with it.
 
 - **Touch:** tap to click, drag, long-press for right-click, and two-finger scroll and pinch where apps support them.
-- **Rotation:** turning the device reconnects in a few seconds at the new orientation.
-- **Text size:** Windows scaling on the streamed display is raised so text is readable (250% on a 3× iPhone, 150% on a 2× screen). Type `scale 200` at the prompt for smaller text and more room, or `scale auto` to go back. Computers and Chromebooks keep the scale Windows already uses.
+- **Rotation:** turn the device and Windows turns with it, without reconnecting (with **virtual-auto**).
+- **Text size:** Windows scaling on the streamed display is raised so text is readable (250% on a 3× iPhone, 150% on a 2× screen). For smaller text and more room, choose a size under **Settings → Windows text size** before connecting. Computers and Chromebooks keep the scale Windows already uses.
 - **Typing:** use the Windows touch keyboard. In Windows 11, set **Settings → Time & language → Typing → Touch keyboard → Show the touch keyboard** to **Always**.
 - **Opening it:** open the host's address (your tunnel address) and paste the blob once. Opened from the Home Screen icon (below), it then connects by itself every time.
 
@@ -151,8 +153,8 @@ Video normally goes straight between the two devices. Some networks can't link d
 **Cloudflare's TURN service** (used by the receiver):
 - **Cost:** 1,000 GB a month free, then $0.05 per GB. A 60 FPS stream uses roughly 5–9 GB an hour through it.
 - **Setup:**
-  1. In the Cloudflare dashboard, open **Realtime** (or **Calls**) → **TURN Server** → **Create**.
-  2. Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\setup_turn.ps1` in the DK Remote folder and paste the Turn Token ID and API token.
+  1. Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\setup_turn.ps1` in the DK Remote folder. It opens Cloudflare in the browser and says what to click (**Realtime → TURN Server → Create**).
+  2. Paste the **Turn Token ID** and **API Token** Cloudflare shows. The script checks them with Cloudflare before saving.
   3. Restart DK Remote.
 - **Security:** receivers only get short-lived logins; the API token stays on the PC.
 - **Shared allowance:** the free 1,000 GB covers the whole Cloudflare account. If other apps on the same account use TURN (with their own budget limits), use a separate account for DK Remote.
@@ -202,7 +204,7 @@ Set these as environment variables before starting the host (for example `$env:D
 
 ## Troubleshooting
 
-- **"Tunnel unavailable or host is down":** check that the host is running, and paste its current blob. `es <blob>` tests the connection without streaming.
+- **"Tunnel unavailable or host is down":** check that the host is running, and paste its current blob. **Settings → Test connection speed** checks the connection without streaming.
 - **"Connection link was rejected":** copy a fresh blob from the host window.
 - **"ICE failed":** the two networks can't link directly; set up a [relay](#when-the-receiver-says-ice-failed-turn-relays).
 - **Picture is scaled or has black bars:** match the display to the receiver, or use the virtual display. On a phone, use **virtual-auto** and open DK Remote from the Home Screen.
@@ -211,6 +213,8 @@ Set these as environment variables before starting the host (for example `$env:D
 - **Monitors stay off after streaming:** press **Ctrl+Alt+Shift+F12**, or restart the PC.
 - **virtual-auto can't find the virtual display:** check that the driver is listed under Display adapters in Device Manager, and run `display_manager.py status`.
 - **Mac: black picture or input ignored:** grant Screen Recording and Accessibility (see Quick start), then restart Terminal and the host.
+- **Colours look washed out:** Windows HDR is on for the streamed display (the host window and the receiver say so). Turn it off in **Settings → System → Display → HDR**; the stream is 8-bit.
+- **A phone gets black bars and doesn't turn:** the host streams a physical monitor. Set **Capture display** to **virtual-auto** in the host window (the receiver shows a reminder).
 - **Choppy video:** look at Diagnostics for lost packets and dropped frames. Use a wired connection for the host if you can, or lower `DK_BITRATE`/`DK_MAXRATE`.
 - **No sound:** tap or click the stream once; browsers start audio only after a tap or click.
 

@@ -426,6 +426,15 @@ class DpiScaleSet(ctypes.Structure):
     _fields_ = [("header", DeviceInfoHeader), ("scaleRel", LONG)]
 
 
+class AdvancedColorInfo(ctypes.Structure):
+    _fields_ = [("header", DeviceInfoHeader), ("value", UINT32), ("colorEncoding", UINT32),
+                ("bitsPerColorChannel", UINT32)]
+
+
+ADVANCED_COLOR_GET = 9  # DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO
+ADVANCED_COLOR_ENABLED = 0x2
+
+
 # Windows' scale steps; the display-config DPI calls count steps from the
 # display's recommended scale (undocumented, but what Settings itself uses).
 DPI_STEPS = (100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500)
@@ -709,7 +718,15 @@ class WindowsBackend:
         try:
             raw = path.read_bytes()
             text = raw.decode("utf-8-sig")
-            updated = add_vdd_resolutions(text, [(width, height), (height, width)], fps)
+            sizes = [(width, height), (height, width)]
+            for item in (mode.get("extra") or [])[:4]:
+                try:
+                    w, h = int(item[0]), int(item[1])
+                except (TypeError, ValueError, IndexError):
+                    continue
+                if 320 <= w <= 8192 and 200 <= h <= 8192 and not w % 2 and not h % 2:
+                    sizes += [(w, h), (h, w)]
+            updated = add_vdd_resolutions(text, sizes, fps)
             if updated is None:
                 return False
             path.write_bytes((b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b"") +
@@ -717,7 +734,7 @@ class WindowsBackend:
         except (OSError, ValueError, UnicodeError) as exc:
             log(f"Could not add {width}x{height} to {path}: {exc}")
             return False
-        log(f"Added {width}x{height} and {height}x{width} to {path}.")
+        log(f"Added {width}x{height} (both ways round) and the receiver's other sizes to {path}.")
         return True
 
     def set_scale(self, gdi_name, percent):
@@ -749,6 +766,17 @@ class WindowsBackend:
                 return None
             log(f"Windows scale on {gdi_name}: {DPI_STEPS[target]}%.")
             return DPI_STEPS[target]
+        return None
+
+    def hdr_enabled(self, gdi_name):
+        """True if Windows HDR is on for this display, None if Windows doesn't say."""
+        for path, info in self.targets(QDC_ONLY_ACTIVE_PATHS)[0]:
+            if info["gdi"].lower() != str(gdi_name).lower():
+                continue
+            state = AdvancedColorInfo()
+            if not self._device_info(state, ADVANCED_COLOR_GET, path.targetInfo.adapterId, path.targetInfo.id):
+                return None
+            return bool(state.value & ADVANCED_COLOR_ENABLED)
         return None
 
     def activate(self, mode):
@@ -1104,8 +1132,10 @@ def request(command, timeout=45, start=True, **fields):
     return reply
 
 
-def acquire(name, pid=None, process=None, width=None, height=None, fps=None):
+def acquire(name, pid=None, process=None, width=None, height=None, fps=None, modes=None):
     mode = {"width": width, "height": height, "fps": fps} if width and height else None
+    if mode and modes:
+        mode["extra"] = modes  # Other sizes the receiver may turn to.
     return request("acquire", name=name, pid=pid, process=process, mode=mode)
 
 
@@ -1118,6 +1148,13 @@ def set_scale(gdi_name, percent):
     if not IS_WINDOWS:
         return None
     return WindowsBackend().set_scale(gdi_name, percent)
+
+
+def hdr_enabled(gdi_name):
+    """Whether Windows HDR is on for one display (None when unknown)."""
+    if not IS_WINDOWS:
+        return None
+    return WindowsBackend().hdr_enabled(gdi_name)
 
 
 def status(start=False):

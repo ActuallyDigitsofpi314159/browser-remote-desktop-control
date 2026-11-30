@@ -269,6 +269,31 @@ class PhoneModes(unittest.TestCase):
     def test_dpi_structures(self):
         self.assertEqual(ctypes.sizeof(dm.DpiScaleGet), 32)
         self.assertEqual(ctypes.sizeof(dm.DpiScaleSet), 24)
+        self.assertEqual(ctypes.sizeof(dm.AdvancedColorInfo), 32)
+
+    def test_the_phones_other_sizes_are_added_up_front(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "vdd_settings.xml")
+            with open(path, "w", newline="") as stream:
+                stream.write(self.SETTINGS)
+            old = os.environ.get("DK_VDD_SETTINGS")
+            os.environ["DK_VDD_SETTINGS"] = path
+            try:
+                mode = {"width": 1206, "height": 2436, "fps": 60,
+                        "extra": [[1206, 2622], [2622, 1206], [99, 7], "bad"]}
+                self.assertTrue(dm.WindowsBackend.ensure_modes(None, mode))
+                self.assertFalse(dm.WindowsBackend.ensure_modes(None, mode), "nothing new the second time")
+            finally:
+                if old is None:
+                    os.environ.pop("DK_VDD_SETTINGS")
+                else:
+                    os.environ["DK_VDD_SETTINGS"] = old
+            with open(path, newline="") as stream:
+                text = stream.read()
+        for size in ((1206, 2436), (2436, 1206), (1206, 2622), (2622, 1206)):
+            self.assertIn(f"<width>{size[0]}</width>\r\n      <height>{size[1]}</height>", text)
+        self.assertEqual(text.count("<resolution>"), 5)
 
 
 if __name__ == "__main__":

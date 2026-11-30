@@ -192,6 +192,46 @@ class Smoothing(unittest.TestCase):
         self.assertEqual(frames, [[(0, (50, 50), "down")]])
 
 
+class Turning(unittest.TestCase):
+    def test_screen_messages_reach_the_session(self):
+        seen = []
+        rh.handle_control_message(Channel(), json.dumps({"type": "screen", "screen": {"width": 2622, "height": 1206}}),
+                                  resize=seen.append)
+        rh.handle_control_message(Channel(), json.dumps({"type": "screen", "screen": "bad"}), resize=seen.append)
+        self.assertEqual(seen, [{"width": 2622, "height": 1206}])
+
+    def test_the_receivers_other_sizes_are_checked(self):
+        self.assertEqual(rh.receiver_modes({"modes": [[1206, 2622], [2622, 1206], [99, 7], "x", [1.5, 2]]}),
+                         [[1206, 2622], [2622, 1206]])
+        self.assertEqual(rh.receiver_modes(None), [])
+
+    def test_the_track_waits_for_the_new_capture_while_the_display_changes(self):
+        class Source:
+            def __init__(self, packets=None):
+                self._queue = asyncio.Queue()
+                self.packets = list(packets or [])
+
+            async def recv(self):
+                if not self.packets:
+                    raise rh.MediaStreamError()
+                return self.packets.pop(0)
+
+        async def run():
+            track = rh.LatestH264Track(Source())
+            track.holding = True
+            first = Packet(b"\x00\x00\x00\x01\x65\x88")
+            waiting = asyncio.create_task(track.recv())
+            await asyncio.sleep(0.05)
+            self.assertFalse(waiting.done(), "the old capture ending does not end the stream")
+            track.replace_source(Source([Packet(b"\x00\x00\x00\x01\x41\x9a")]), first)
+            self.assertIs(await asyncio.wait_for(waiting, 1), first)
+            track.holding = False
+            await track.recv()
+            with self.assertRaises(rh.MediaStreamError):
+                await track.recv()
+        asyncio.run(run())
+
+
 class Relay(unittest.TestCase):
     def setUp(self):
         self.saved = rh.TURN_FILE

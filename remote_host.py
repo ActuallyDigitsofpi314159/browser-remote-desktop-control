@@ -37,7 +37,7 @@ except ImportError:  # Older checkouts without the display manager.
 HOST = "127.0.0.1"
 BIND_HOST = os.environ.get("DK_BIND_HOST", HOST)
 PORT = 8765
-BUILD_VERSION = "2026.11.29.1"
+BUILD_VERSION = "2026.11.30.1"
 IS_MAC = sys.platform == "darwin"
 FPS = int(os.environ.get("DK_FPS", "60"))
 WIDTH = 1366
@@ -461,7 +461,7 @@ class ManagedDisplay:
         self.lock = asyncio.Lock()
         self.release_task = None
 
-    async def acquire(self, requested):
+    async def acquire(self, requested, extra=None):
         if self.release_task and not self.release_task.done():
             self.release_task.cancel()
         self.release_task = None
@@ -473,7 +473,8 @@ class ManagedDisplay:
             width, height = requested
             try:
                 reply = await asyncio.to_thread(display_manager.acquire, self.NAME, pid=os.getpid(),
-                                                width=width, height=height, fps=FPS)
+                                                width=width, height=height, fps=FPS,
+                                                modes=extra)
             except RuntimeError as exc:
                 raise RuntimeError("Automatic virtual display: " + str(exc)) from exc
             self.held = True
@@ -535,9 +536,37 @@ async def apply_receiver_scale(selected, screen, managed=None):
     return applied
 
 
-async def capture_for_controller(requested, managed=None):
+def receiver_modes(screen):
+    """The receiver's other likely sizes (it may turn), to add to MTT up front."""
+    modes = screen.get("modes") if isinstance(screen, dict) else None
+    result = []
+    for item in modes[:4] if isinstance(modes, list) else []:
+        if (isinstance(item, list) and len(item) == 2 and all(type(v) is int for v in item) and
+                320 <= item[0] <= 8192 and 200 <= item[1] <= 8192 and not item[0] % 2 and not item[1] % 2):
+            result.append(item)
+    return result
+
+
+async def check_display_colors(selected):
+    """Windows HDR on the streamed display makes an 8-bit capture look washed out."""
+    if IS_MAC or display_manager is None or not hasattr(display_manager, "hdr_enabled"):
+        return
+    try:
+        enabled = await asyncio.to_thread(display_manager.hdr_enabled, selected["name"])
+    except Exception as exc:
+        print("[display] Could not check HDR:", exc)
+        return
+    if enabled:
+        selected["colorNote"] = ("Windows HDR is on for the streamed display, which makes the stream "
+                                 "look washed out. Turn it off: Settings > System > Display > HDR.")
+        print("[display]", selected["colorNote"])
+    else:
+        selected.pop("colorNote", None)
+
+
+async def capture_for_controller(requested, managed=None, extra=None):
     if managed is not None:
-        await managed.acquire(requested)
+        await managed.acquire(requested, extra)
         selected = await select_managed_display()
     else:
         selected = await asyncio.to_thread(select_capture_display)
@@ -598,7 +627,7 @@ def windows_virtual_monitors():
                 break
             identity = (monitor.DeviceID + " " + monitor.DeviceString + " " +
                         adapter.DeviceString).lower()
-            if "mtt1337" in identity or "mttvdd" in identity or "virtual display driver" in identity:
+            if any(marker in identity for marker in ("mtt1337", "mttvdd", "vdd by mtt", "virtual display driver")):
                 monitors[adapter.DeviceName.upper()] = monitor.DeviceID or monitor.DeviceString
             monitor_index += 1
         adapter_index += 1
@@ -1146,6 +1175,9 @@ class LatestH264Track(MediaStreamTrack):
         self.last_send_time = None
         self.pts_offset = 0
         self.rebase = False
+        # While the display changes size the old capture may end before its
+        # replacement starts. Wait for the new source instead of ending the track.
+        self.holding = False
 
     def replace_source(self, source, first_packet):
         # A new NVENC process begins with SPS/PPS/IDR. Switch at that IDR,
@@ -1163,15 +1195,24 @@ class LatestH264Track(MediaStreamTrack):
             self.changed.clear()
             read = asyncio.create_task(source.recv())
             changed = asyncio.create_task(self.changed.wait())
+            ended = False
             try:
                 await asyncio.wait((read, changed), return_when=asyncio.FIRST_COMPLETED)
                 if source is self.source and not self.stopped:
-                    return read.result()
+                    ended = (self.holding and read.done() and not read.cancelled()
+                             and read.exception() is not None)
+                    if not ended:
+                        return read.result()
             finally:
                 for task in (read, changed):
                     if not task.done():
                         task.cancel()
                 await asyncio.gather(read, changed, return_exceptions=True)
+            if ended:
+                try:
+                    await asyncio.wait_for(self.changed.wait(), timeout=10)
+                except asyncio.TimeoutError:
+                    break
             if self.pending:
                 return self.pending.popleft()
         raise MediaStreamError
@@ -1701,6 +1742,24 @@ class CapturePipeline:
         self.closed = False
         self.restarts = 0
         self.retired = []
+        self.swap = asyncio.Lock()
+
+    async def replace(self, cap):
+        """Start a new capture (new bitrate or display size); switch at its first IDR."""
+        replacement = await CaptureProcess.open(self.selected, self.quality, cap, self.fast)
+        try:
+            first = await asyncio.wait_for(replacement.player.video.recv(), timeout=3)
+            if not mark_h264_keyframe(first).is_keyframe:
+                raise RuntimeError("New capture did not start with an IDR")
+        except BaseException:
+            await replacement.close()
+            raise
+        old = self.capture
+        self.retired.append(old)
+        self.capture = replacement
+        self.track.replace_source(replacement.player.video, first)
+        await old.close()
+        self.retired.remove(old)
 
     @classmethod
     async def open(cls, selected, quality, stream_mode="stable", fast=False):
@@ -1730,31 +1789,18 @@ class CapturePipeline:
             cap = self.rate.suggested()
             if abs(cap - self.rate.cap) < self.rate.cap * .1:
                 continue
-            replacement = None
             try:
-                replacement = await CaptureProcess.open(self.selected, self.quality, cap, self.fast)
-                first = await asyncio.wait_for(replacement.player.video.recv(), timeout=3)
-                if not mark_h264_keyframe(first).is_keyframe:
-                    raise RuntimeError("New capture did not start with an IDR")
-                old = self.capture
-                self.retired.append(old)
-                self.capture = replacement
-                self.track.replace_source(replacement.player.video, first)
-                replacement = None
+                async with self.swap:
+                    await self.replace(cap)
                 self.rate.cap = cap
                 self.rate.last_change = time.monotonic()
                 self.restarts += 1
                 print(f"[video] Peak budget {cap / 1000000:.1f} Mbps: {self.rate.reason}")
-                await old.close()
-                self.retired.remove(old)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self.rate.last_change = time.monotonic()
                 print("[video] Could not change bitrate; retaining current capture:", exc)
-            finally:
-                if replacement:
-                    await replacement.close()
 
     async def close(self):
         self.closed = True
@@ -1844,9 +1890,10 @@ async def release_host_pointer_and_escape(channel, input_state=None, key_name="E
 
 
 def handle_control_message(channel, raw, track=None, selected=None, audio=None, quality="sharp",
-                           input_state=None, playout=None, pipeline=None):
+                           input_state=None, playout=None, pipeline=None, resize=None):
     try:
-        _handle_control_message(channel, raw, track, selected, audio, quality, input_state, playout, pipeline)
+        _handle_control_message(channel, raw, track, selected, audio, quality, input_state, playout,
+                                pipeline, resize)
     except Exception as exc:
         now = time.monotonic()
         if input_state is None or now - input_state.last_error >= 1:
@@ -1858,7 +1905,7 @@ def handle_control_message(channel, raw, track=None, selected=None, audio=None, 
 
 
 def _handle_control_message(channel, raw, track=None, selected=None, audio=None, quality="sharp",
-                            input_state=None, playout=None, pipeline=None):
+                            input_state=None, playout=None, pipeline=None, resize=None):
     global escape_task
     try:
         msg = json.loads(raw)
@@ -1876,6 +1923,11 @@ def _handle_control_message(channel, raw, track=None, selected=None, audio=None,
     if kind == "touch":
         if input_state and input_state.touch:
             input_state.touch.frame(msg.get("points"))
+        return
+    if kind == "screen":
+        # The receiver turned, or asked for another Windows text size.
+        if resize and isinstance(msg.get("screen"), dict):
+            resize(msg["screen"])
         return
     if kind == "smoothing":
         # The receiver asks for jitter smoothing only on relayed (TURN) paths.
@@ -1900,6 +1952,9 @@ def _handle_control_message(channel, raw, track=None, selected=None, audio=None,
                                      "fps": FPS, "targetWidth": selected.get("width", WIDTH) if selected else WIDTH,
                                      "targetHeight": selected.get("height", HEIGHT) if selected else HEIGHT,
                                      "resolutionNote": selected.get("resolutionNote", "") if selected else "",
+                                     "phoneNote": selected.get("phoneNote", "") if selected else "",
+                                     "colorNote": selected.get("colorNote", "") if selected else "",
+                                     "liveResize": True,
                                      "videoPipe": "complete frames" if LOW_DELAY_DEMUX else "legacy parser",
                                      "bitrate": video["bitrate"], "quality": quality,
                                      "audio": audio.status() if audio else ("unavailable" if AUDIO_ENABLED else "off on host"),
@@ -2292,8 +2347,18 @@ async def create_session(request, params, remote_offer, requested_resolution,
             if client_id and session.get("client_id") == client_id and session.get("cleanup"):
                 await session["cleanup"]()
         async with request.app["display_config_lock"]:
-            selected = await capture_for_controller(requested_resolution, managed)
+            selected = await capture_for_controller(requested_resolution, managed,
+                                                    receiver_modes(params.get("screen")))
             await apply_receiver_scale(selected, params.get("screen"), managed)
+        await check_display_colors(selected)
+        screen = params.get("screen")
+        if (not IS_MAC and isinstance(screen, dict) and screen.get("touch") is True and
+                CAPTURE_DISPLAY not in ("virtual", MANAGED_DISPLAY)):
+            selected["phoneNote"] = ("This PC streams its main monitor, so Windows can't match the "
+                                     "phone's size, rotation or text size. In the host window, set "
+                                     "Capture display to virtual-auto (needs the virtual display driver).")
+            print("[display] Phone connected, but Capture display is", CAPTURE_DISPLAY,
+                  "- set it to virtual-auto to match the phone's screen.")
         if params.get("screen") is None:
             selected["resolutionNote"] = "This HTML client did not report its screen size. Close the old client/about:blank tab and open the updated HTML."
             print("[client] Older HTML connected without screen resolution; using the compatibility resolution.")
@@ -2369,6 +2434,9 @@ async def create_session(request, params, remote_offer, requested_resolution,
                                          "hostBuild": BUILD_VERSION,
                                          "fps": FPS, "targetWidth": selected["width"], "targetHeight": selected["height"],
                                          "resolutionNote": selected.get("resolutionNote", ""),
+                                         "phoneNote": selected.get("phoneNote", ""),
+                                         "colorNote": selected.get("colorNote", ""),
+                                         "liveResize": True,
                                          "videoPipe": "complete frames" if LOW_DELAY_DEMUX else "legacy parser",
                                          "bitrate": video["bitrate"], "quality": quality,
                                          "audio": "starting" if audio_track else ("unavailable" if AUDIO_ENABLED else "off on host"),
@@ -2395,7 +2463,7 @@ async def create_session(request, params, remote_offer, requested_resolution,
                 if session_id in sessions:
                     sessions[session_id]["last_activity"] = time.monotonic()
                 handle_control_message(channel, message, live_track, selected, audio_track,
-                                       quality, input_state, playout, pipeline)
+                                       quality, input_state, playout, pipeline, request_resize)
         @channel.on("close")
         def on_close():
             if channel.label == "control":
@@ -2424,12 +2492,82 @@ async def create_session(request, params, remote_offer, requested_resolution,
         release_if_idle()
 
     sessions[session_id]["cleanup"] = cleanup
+    resize_state = {"latest": None, "task": None}
+
+    def request_resize(screen):
+        resize_state["latest"] = screen
+        if resize_state["task"] is None or resize_state["task"].done():
+            resize_state["task"] = asyncio.create_task(resize_worker())
+
+    async def resize_worker():
+        # Only the newest size matters when the phone turns twice quickly.
+        while resize_state["latest"] is not None and session_id in sessions:
+            screen, resize_state["latest"] = resize_state["latest"], None
+            try:
+                await resize_stream(screen)
+            except Exception as exc:
+                print("[display] Could not follow the receiver's new size; reconnecting:", exc)
+                for channel in control_channels:
+                    if channel.readyState == "open":
+                        channel.send(json.dumps({"type": "capture_restart"}))
+                return
+
+    async def resize_stream(screen):
+        """Match a turned phone without reconnecting: change the virtual display's
+        mode, then swap in a capture of the new size at its first keyframe."""
+        try:
+            requested = controller_resolution(screen)
+        except ValueError:
+            return
+        session = sessions.get(session_id)
+        if session is None:
+            return
+        virtual = not IS_MAC and CAPTURE_DISPLAY in ("virtual", MANAGED_DISPLAY)
+        if not virtual:
+            return  # The picture is fitted to the receiver instead.
+        async with request.app["display_config_lock"]:
+            await apply_receiver_scale(selected, screen, managed)
+            if (requested == (selected["width"], selected["height"]) or len(sessions) != 1 or
+                    (managed is not None and not managed.first) or any(size % 2 for size in requested)):
+                return
+            session["resizing"] = True
+            live_track.holding = True
+            try:
+                try:
+                    target = await asyncio.to_thread(set_virtual_resolution, selected, requested)
+                except RuntimeError as exc:
+                    print("[display] Keeping the current mode:", exc)
+                    selected["resolutionNote"] = str(exc)
+                    return
+                current = None
+                for _ in range(30):
+                    current = await asyncio.to_thread(select_capture_display)
+                    if (current["width"], current["height"]) == target:
+                        break
+                    await asyncio.sleep(0.1)
+                kept = {key: selected[key] for key in ("encoder", "scale", "colorNote") if key in selected}
+                selected.clear()
+                selected.update(current, **kept)
+                selected["requestedWidth"], selected["requestedHeight"] = requested
+                selected["resolutionNote"] = ("Host and receiver pixel dimensions match" if target == requested
+                                              else f"Host {target[0]}x{target[1]} differs from receiver "
+                                                   f"{requested[0]}x{requested[1]}; fitting the picture.")
+                input_state.page_height = selected["height"]
+                async with pipeline.swap:
+                    await pipeline.replace(pipeline.rate.cap)
+                print(f"[display] Receiver turned: stream now {target[0]}x{target[1]} (no reconnect)")
+            finally:
+                live_track.holding = False
+                live_track.changed.set()
+                session["resizing"] = False
 
     async def watch_display():
         while session_id in sessions:
             await asyncio.sleep(1.5)
             if session_id not in sessions:
                 return
+            if sessions[session_id].get("resizing"):
+                continue
             # Chrome may throttle or freeze a background tab's control pings.
             # Keep the encoder alive across tab switches and brief lid sleeps,
             # then release stale sessions if the controller never returns.
@@ -2441,8 +2579,8 @@ async def create_session(request, params, remote_offer, requested_resolution,
                 # Driver enumeration may block during hotplug or mode changes.
                 # It must not stall the loop that sends video and handles input.
                 current = await asyncio.to_thread(select_capture_display)
-                if session_id not in sessions:
-                    return
+                if session_id not in sessions or sessions[session_id].get("resizing"):
+                    continue
                 moved = any(current[field] != selected[field]
                             for field in ("adapter", "output", "name", "bounds"))
             except Exception as exc:
