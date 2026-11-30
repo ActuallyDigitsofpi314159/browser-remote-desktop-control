@@ -117,6 +117,97 @@ class FastPlayback(unittest.TestCase):
             rh.IS_MAC, rh.FFMPEG_EXE = saved
 
 
+class Pulsing(unittest.TestCase):
+    def options(self, encoder, intra_refresh):
+        saved = rh.IS_MAC, rh.FFMPEG_EXE, rh.NVENC_INTRA_REFRESH
+        rh.IS_MAC, rh.FFMPEG_EXE, rh.NVENC_INTRA_REFRESH = False, "ffmpeg", intra_refresh
+        try:
+            selected = {"adapter": 0, "output": 0, "encoder": encoder, "width": 1920, "height": 1080}
+            return rh.build_ffmpeg(selected, "sharp", None, True)
+        finally:
+            rh.IS_MAC, rh.FFMPEG_EXE, rh.NVENC_INTRA_REFRESH = saved
+
+    def test_nvenc_refreshes_gradually_instead_of_keyframes(self):
+        command = self.options("nvenc", True)
+        self.assertEqual(command[command.index("-intra-refresh") + 1], "1")
+        self.assertEqual(command[command.index("-g") + 1], str(rh.FPS))
+        self.assertEqual(command.count("-g"), 1)
+
+    def test_other_encoders_send_rare_keyframes(self):
+        for command in (self.options("nvenc", False), self.options("amf", True)):
+            self.assertNotIn("-intra-refresh", command)
+            self.assertEqual(command[command.index("-g") + 1], str(rh.GOP))
+        self.assertGreaterEqual(rh.GOP, rh.FPS * 10)
+
+    def test_adaptive_bitrate_ignores_the_burst_after_a_change_and_waits_longer(self):
+        rate = rh.VideoRateController("sharp")
+        rate.quiet_until = 100
+        rate.observe({"lossFraction": .5, "rttMs": 900}, now=99)
+        self.assertIsNone(rate.congested_since, "the keyframe burst after a swap isn't congestion")
+        rate.observe({"lossFraction": .015, "rttMs": 20}, now=101)
+        self.assertIsNone(rate.congested_since, "1.5% loss is left to NACK")
+        rate.last_change = 0
+        rate.observe({"lossFraction": .05, "rttMs": 20}, now=102)
+        self.assertEqual(rate.suggested(now=105), rate.cap, "brief congestion keeps the bitrate")
+        rate.observe({"lossFraction": .05, "rttMs": 20}, now=107)
+        self.assertLess(rate.suggested(now=107.5), rate.cap)
+
+    def test_keyframe_requests_swap_in_a_fresh_capture_at_most_once_a_second(self):
+        class Psfb:
+            def __init__(self, fmt):
+                self.fmt = fmt
+        sys.modules["aiortc.rtp"].RtcpPsfbPacket = Psfb
+
+        class Pipeline:
+            closed = False
+            rate = types.SimpleNamespace(cap=1)
+
+            def __init__(self):
+                self.swap = asyncio.Lock()
+                self.replaced = 0
+
+            async def replace(self, cap):
+                self.replaced += 1
+
+        async def run():
+            seen = []
+
+            async def original(packet):
+                seen.append(packet.fmt)
+            sender = types.SimpleNamespace(_handle_rtcp_packet=original)
+            pipeline = Pipeline()
+            rh.install_keyframe_requests(sender, pipeline)
+            await sender._handle_rtcp_packet(Psfb(1))
+            await asyncio.sleep(0)
+            self.assertEqual(pipeline.replaced, 0, "not in the first seconds of a stream")
+            saved = rh.time.monotonic
+            rh.time.monotonic = lambda: saved() + 3
+            try:
+                for _ in range(3):
+                    await sender._handle_rtcp_packet(Psfb(1))
+                    await asyncio.sleep(0.01)
+                await sender._handle_rtcp_packet(Psfb(15))
+            finally:
+                rh.time.monotonic = saved
+            self.assertEqual(pipeline.replaced, 1)
+            self.assertEqual(seen, [1, 1, 1, 1, 15], "aiortc still sees every packet")
+        asyncio.run(run())
+
+
+class DisplayDefaults(unittest.TestCase):
+    def test_virtual_auto_is_the_default_when_the_mtt_driver_is_installed(self):
+        saved = rh.os.name, rh.display_manager
+        present, missing = Path(__file__), Path("/nonexistent/vdd.xml")  # Before os.name changes.
+        try:
+            rh.os.name = "nt"
+            rh.display_manager = types.SimpleNamespace(vdd_settings_path=lambda: present)
+            self.assertEqual(rh.default_capture_display(), rh.MANAGED_DISPLAY)
+            rh.display_manager = types.SimpleNamespace(vdd_settings_path=lambda: missing)
+            self.assertEqual(rh.default_capture_display(), "primary")
+        finally:
+            rh.os.name, rh.display_manager = saved
+
+
 class Touch(unittest.TestCase):
     def setUp(self):
         self.frames = []

@@ -37,7 +37,7 @@ except ImportError:  # Older checkouts without the display manager.
 HOST = "127.0.0.1"
 BIND_HOST = os.environ.get("DK_BIND_HOST", HOST)
 PORT = 8765
-BUILD_VERSION = "2026.11.30.1"
+BUILD_VERSION = "2026.11.30.2"
 IS_MAC = sys.platform == "darwin"
 FPS = int(os.environ.get("DK_FPS", "60"))
 WIDTH = 1366
@@ -89,10 +89,18 @@ EFFECTIVE_RATE_MODE = RATE_MODE
 QUALITY_MODE = "sharp"
 MAC_AUDIO_DEVICE = os.environ.get("DK_MAC_AUDIO_DEVICE", "BlackHole 2ch")
 AUDIO_ENABLED = not IS_MAC
-GOP = int(os.environ.get("DK_GOP", str(max(1, FPS))))
+# Keyframes are big, and in the small burst budget each one makes the picture
+# soften for a moment. Lost packets are repaired by NACK or by a keyframe the
+# receiver asks for (PLI), so routine keyframes are rare: NVENC refreshes the
+# picture gradually instead (intra-refresh, one sweep per second) and other
+# encoders send a keyframe every 10 seconds.
+GOP = int(os.environ.get("DK_GOP", str(max(1, FPS * 10))))
+INTRA_REFRESH = os.environ.get("DK_INTRA_REFRESH", "1") != "0"
+NVENC_INTRA_REFRESH = False  # Set when FFmpeg's NVENC supports it.
 if FPS < 1 or GOP < 1:
     raise ValueError("DK_FPS and DK_GOP must be positive integers")
 BASE = Path(__file__).resolve().parent
+DISPLAY_CHOSEN = "DK_CAPTURE_DISPLAY" in os.environ
 SECRET_FILE = BASE / "remote_secret.txt"
 SETTINGS_FILE = BASE / "remote_settings.json"
 # Optional named Cloudflare tunnel (stable address). Kept out of git.
@@ -109,11 +117,85 @@ try:
         QUALITY_MODE = saved_settings["quality"]
     if isinstance(saved_settings, dict) and isinstance(saved_settings.get("audio"), bool):
         AUDIO_ENABLED = saved_settings["audio"]
+    # Before settings version 2 the host window saved "primary" even when
+    # nobody chose it, so that value only counts once it was picked again.
     if (not IS_MAC and "DK_CAPTURE_DISPLAY" not in os.environ and
-            isinstance(saved_settings, dict) and saved_settings.get("display") in DISPLAY_CHOICES):
+            isinstance(saved_settings, dict) and saved_settings.get("display") in DISPLAY_CHOICES and
+            (saved_settings.get("version") == 2 or saved_settings["display"] != "primary")):
         CAPTURE_DISPLAY = saved_settings["display"]
+        DISPLAY_CHOSEN = True
 except (OSError, ValueError, TypeError):
     pass
+
+TABLET_POSTURE = os.environ.get("DK_TABLET_POSTURE", "1") != "0"
+TABLET_RESTORE_FILE = BASE / "remote_tablet_restore.json"
+SLATE_KEY = r"SYSTEM\CurrentControlSet\Control\PriorityControl"
+
+
+def set_tablet_posture(on, restore_file=None):
+    """Windows' tablet posture, as when a 2-in-1's keyboard folds away (bigger,
+    touch-friendly taskbar and spacing). Phones get it while they stream.
+
+    Windows reads it from ConvertibleSlateMode (0 = tablet), which 2-in-1
+    hardware normally sets. The old value is kept in a file so a crash still
+    restores it at the next start. Returns True if anything changed."""
+    if os.name != "nt":
+        return False
+    import winreg
+    restore_file = restore_file or TABLET_RESTORE_FILE
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, SLATE_KEY, 0,
+                            winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
+            if on:
+                if not restore_file.exists():
+                    try:
+                        old = winreg.QueryValueEx(key, "ConvertibleSlateMode")[0]
+                    except FileNotFoundError:
+                        old = None
+                    restore_file.write_text(json.dumps({"old": old}), encoding="utf-8")
+                winreg.SetValueEx(key, "ConvertibleSlateMode", 0, winreg.REG_DWORD, 0)
+            else:
+                if not restore_file.exists():
+                    return False
+                old = json.loads(restore_file.read_text(encoding="utf-8")).get("old")
+                if old is None:
+                    try:
+                        winreg.DeleteValue(key, "ConvertibleSlateMode")
+                    except FileNotFoundError:
+                        pass
+                else:
+                    winreg.SetValueEx(key, "ConvertibleSlateMode", 0, winreg.REG_DWORD, int(old))
+                restore_file.unlink()
+    except (OSError, ValueError) as exc:
+        print("[display] Could not change Windows' tablet posture:", exc)
+        return False
+    result = ctypes.c_size_t()
+    ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "ConvertibleSlateModeChanged",
+                                             0x0002, 1000, ctypes.byref(result))
+    print("[display] Windows tablet posture", "on for the touch receiver" if on else "off")
+    return True
+
+
+async def tablet_posture_off_soon():
+    # Reconnects keep the posture; it ends a few seconds after the last stream.
+    await asyncio.sleep(4)
+    if not sessions:
+        await asyncio.to_thread(set_tablet_posture, False)
+
+
+def default_capture_display():
+    """virtual-auto when the MTT driver is installed: a receiver then gets
+    Windows at its own resolution, with the physical monitors off."""
+    if os.name != "nt" or display_manager is None:
+        return "primary"
+    try:
+        return MANAGED_DISPLAY if display_manager.vdd_settings_path().exists() else "primary"
+    except Exception:
+        return "primary"
+
+
+if not DISPLAY_CHOSEN and not IS_MAC:
+    CAPTURE_DISPLAY = default_capture_display()
 
 if os.name == "nt":
     # Per-monitor DPI awareness: cursor and touch positions stay in physical
@@ -1493,6 +1575,9 @@ def check_ffmpeg(exe):
                 not re.search(r"(?m)^\s+vbr\s", help_text)):
             available.remove("nvenc")
             print("[capture] NVENC bounded VBR is unavailable in this FFmpeg build.")
+    if not IS_MAC and "nvenc" in available:
+        globals()["NVENC_INTRA_REFRESH"] = INTRA_REFRESH and bool(re.search(
+            r"(?m)^\s+-intra-refresh\s", encoder_options.stdout + encoder_options.stderr))
     ENCODER_CANDIDATES = ([name for name in ENCODER_NAMES if name in available]
                           if ENCODER_PREFERENCE == "auto" else
                           [ENCODER_PREFERENCE] if ENCODER_PREFERENCE in available else [])
@@ -1554,7 +1639,13 @@ def build_ffmpeg(selected, quality="sharp", bitrate_cap=None, fast=False):
             "-an", "-c:v", ENCODER_NAMES[encoder], "-profile:v", "baseline",
             "-b:v", video["bitrate"],
             "-maxrate", video["maxrate"] if EFFECTIVE_RATE_MODE == "vbr" else video["bitrate"],
-            "-bufsize", video["buffer"], "-g", str(GOP), "-bf", "0"]
+            "-bufsize", video["buffer"], "-bf", "0"]
+    if encoder == "nvenc" and NVENC_INTRA_REFRESH:
+        # No routine keyframes: a column of fresh blocks sweeps the picture
+        # once a second. -g is the sweep length here.
+        command += ["-g", str(max(1, FPS)), "-intra-refresh", "1"]
+    else:
+        command += ["-g", str(GOP)]
     if encoder == "nvenc":
         # Fast playback skips the quarter-resolution first pass (about 1 ms per
         # frame) in favour of encode latency.
@@ -1604,24 +1695,28 @@ class VideoRateController:
         self.congested_since = None
         self.clean_since = None
         self.last_change = time.monotonic()
+        # A capture swap starts with a keyframe burst that briefly raises RTT.
+        self.quiet_until = 0
         self.reason = "Stable quality / fixed bitrate budget"
 
     def observe(self, stats, now=None):
         now = time.monotonic() if now is None else now
+        if now < self.quiet_until:
+            return
         loss = float(stats.get("lossFraction", 0))
         loss = max(0.0, min(1.0, loss)) if math.isfinite(loss) else 0.0
         rtt = stats.get("rttMs")
         if isinstance(rtt, (int, float)) and math.isfinite(rtt) and rtt >= 0:
             self.baseline_rtt = rtt if self.baseline_rtt is None else min(self.baseline_rtt, rtt)
-            queued = rtt > self.baseline_rtt + 70
+            queued = rtt > self.baseline_rtt + 100
         else:
             queued = False
-        if loss >= .01 or queued:
+        if loss >= .02 or queued:
             if self.congested_since is None:
                 self.congested_since = now
             self.congested_until = now + 4
             self.clean_since = None
-            self.reason = "Reducing bitrate for packet loss" if loss >= .01 else "Reducing bitrate for network queueing"
+            self.reason = "Reducing bitrate for packet loss" if loss >= .02 else "Reducing bitrate for network queueing"
         else:
             self.congested_since = None
             if self.clean_since is None:
@@ -1634,11 +1729,13 @@ class VideoRateController:
 
     def suggested(self, now=None):
         now = time.monotonic() if now is None else now
-        if now - self.last_change < 12:
+        # Each change restarts the encoder, which shows as a brief pulse, so
+        # changes are rare and only for congestion that lasts.
+        if now - self.last_change < 20:
             return self.cap
         desired = self.cap
         fresh_remb = self.remb is not None and now - self.remb_time < 5
-        sustained = (self.congested_since is not None and now - self.congested_since >= 3
+        sustained = (self.congested_since is not None and now - self.congested_since >= 5
                      and now < self.congested_until)
         # REMB alone may follow our current sending rate, especially on a
         # quiet desktop. Chasing it creates a self-induced bitrate staircase.
@@ -1794,6 +1891,7 @@ class CapturePipeline:
                     await self.replace(cap)
                 self.rate.cap = cap
                 self.rate.last_change = time.monotonic()
+                self.rate.quiet_until = time.monotonic() + 5
                 self.restarts += 1
                 print(f"[video] Peak budget {cap / 1000000:.1f} Mbps: {self.rate.reason}")
             except asyncio.CancelledError:
@@ -1828,6 +1926,35 @@ def install_bandwidth_feedback(sender, controller):
                     controller.observe_remb(bitrate)
             except ValueError:
                 pass
+        await original(packet)
+
+    sender._handle_rtcp_packet = handle
+
+
+def install_keyframe_requests(sender, pipeline):
+    """Answer the receiver's keyframe requests (PLI/FIR) with a fresh capture.
+
+    aiortc ignores them for pre-encoded video, and FFmpeg can't be asked for a
+    keyframe while it runs, so a new capture (which starts with one) is swapped
+    in. At most one a second, and not right after the stream starts."""
+    from aiortc.rtp import RtcpPsfbPacket
+    original = sender._handle_rtcp_packet
+    state = {"next": time.monotonic() + 2.0, "task": None}
+
+    async def keyframe():
+        try:
+            async with pipeline.swap:
+                await pipeline.replace(pipeline.rate.cap)
+            print("[video] Keyframe sent for the receiver (it lost part of the picture)")
+        except Exception as exc:
+            print("[video] Could not send a keyframe:", exc)
+        state["next"] = time.monotonic() + 1.0
+
+    async def handle(packet):
+        if (isinstance(packet, RtcpPsfbPacket) and packet.fmt in (1, 4) and not pipeline.closed
+                and time.monotonic() >= state["next"] and not pipeline.swap.locked()
+                and (state["task"] is None or state["task"].done())):
+            state["task"] = asyncio.create_task(keyframe())
         await original(packet)
 
     sender._handle_rtcp_packet = handle
@@ -2339,6 +2466,8 @@ async def create_session(request, params, remote_offer, requested_resolution,
     def release_if_idle():
         if managed and not sessions:
             managed.release_soon()
+        if not sessions and TABLET_RESTORE_FILE.exists():
+            asyncio.create_task(tablet_posture_off_soon())
 
     try:
         # A resumed tab gets a fresh peer, while its old ICE transport may
@@ -2359,6 +2488,9 @@ async def create_session(request, params, remote_offer, requested_resolution,
                                      "Capture display to virtual-auto (needs the virtual display driver).")
             print("[display] Phone connected, but Capture display is", CAPTURE_DISPLAY,
                   "- set it to virtual-auto to match the phone's screen.")
+        elif (not IS_MAC and TABLET_POSTURE and isinstance(screen, dict) and screen.get("touch") is True
+              and not TABLET_RESTORE_FILE.exists()):
+            await asyncio.to_thread(set_tablet_posture, True)
         if params.get("screen") is None:
             selected["resolutionNote"] = "This HTML client did not report its screen size. Close the old client/about:blank tab and open the updated HTML."
             print("[client] Older HTML connected without screen resolution; using the compatibility resolution.")
@@ -2383,6 +2515,7 @@ async def create_session(request, params, remote_offer, requested_resolution,
         playout = install_low_delay_sender(sender, 0)
         print("[latency] Playout hint 0 ms (relayed paths may ask for 0-%d ms)" % PLAYOUT_MAX_MS)
         install_bandwidth_feedback(sender, pipeline.rate)
+        install_keyframe_requests(sender, pipeline)
         retain_retransmissions()
         if stream_mode == "adaptive":
             pipeline.rate.reason = "Adaptive bandwidth enabled"
@@ -2627,6 +2760,7 @@ async def create_session(request, params, remote_offer, requested_resolution,
 
 async def on_shutdown(_app):
     global escape_task
+    await asyncio.to_thread(set_tablet_posture, False)
     if escape_task and not escape_task.done():
         escape_task.cancel()
         await asyncio.gather(escape_task, return_exceptions=True)
@@ -3004,7 +3138,7 @@ def desktop_gui():
                 settings = settings if isinstance(settings, dict) else {}
             except (OSError, ValueError):
                 settings = {}
-            settings.update({"quality": quality.get(), "audio": audio.get()})
+            settings.update({"quality": quality.get(), "audio": audio.get(), "version": 2})
             if not IS_MAC:
                 settings["display"] = display_choice.get()
             SETTINGS_FILE.write_text(json.dumps(settings), encoding="utf-8")
@@ -3119,6 +3253,7 @@ def desktop_gui():
 
 def main():
     global FFMPEG_EXE
+    set_tablet_posture(False)  # Left on if the host stopped mid-stream.
 
     if os.name != "nt" and not IS_MAC:
         raise RuntimeError("The host supports Windows and macOS. The receiver works in any compatible browser.")

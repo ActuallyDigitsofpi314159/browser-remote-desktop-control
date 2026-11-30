@@ -58,6 +58,7 @@ On an iPhone, iPad or Android device, Windows behaves like a touchscreen. The st
 - **Touch:** tap to click, drag, long-press for right-click, and two-finger scroll and pinch where apps support them.
 - **Rotation:** turn the device and Windows turns with it, without reconnecting (with **virtual-auto**).
 - **Text size:** Windows scaling on the streamed display is raised so text is readable (250% on a 3× iPhone, 150% on a 2× screen). For smaller text and more room, choose a size under **Settings → Windows text size** before connecting. Computers and Chromebooks keep the scale Windows already uses.
+- **Tablet posture:** while a phone or tablet streams, Windows is told it's a tablet, like a 2-in-1 with its keyboard folded away, so it uses its touch-friendly taskbar and spacing. It goes back a few seconds after the stream ends. Some desktop PCs ignore it. Turn it off with `DK_TABLET_POSTURE=0`.
 - **Typing:** use the Windows touch keyboard. In Windows 11, set **Settings → Time & language → Typing → Touch keyboard → Show the touch keyboard** to **Always**.
 - **Opening it:** open the host's address (your tunnel address) and paste the blob once. Opened from the Home Screen icon (below), it then connects by itself every time.
 
@@ -71,9 +72,9 @@ Pick the display under **Capture display** in the host window. The choice is rem
 
 | Choice | Streams |
 |---|---|
-| `primary` (default) | The main Windows display |
+| `primary` | The main Windows display (the default without the MTT driver) |
 | `virtual` | The MTT virtual display, while your monitors stay as they are |
-| `virtual-auto` | The MTT virtual display, turned on only while someone is connected, with the physical monitors off |
+| `virtual-auto` | The MTT virtual display at the receiver's exact resolution, turned on only while someone is connected, with the physical monitors off (the default once the MTT driver is installed) |
 | `manual` | A specific display (`DK_DISPLAY_ADAPTER_INDEX`, `DK_DISPLAY_OUTPUT_INDEX`) |
 
 The receiver asks for its own resolution (screen size × pixel ratio). If the streamed display matches, the picture is pixel-for-pixel. Otherwise the picture is scaled to fit. The virtual display can always match the receiver.
@@ -173,7 +174,9 @@ DK Remote keeps every stage short:
 
 **Picture:** the default is 14 Mbps, with peaks of 20 Mbps. With room on your network, raise it before starting the host, for example `$env:DK_BITRATE='30M'; $env:DK_MAXRATE='40M'` in PowerShell or `DK_BITRATE=30M DK_MAXRATE=40M ./start_mac.command` on a Mac.
 
-**Quality vs. bandwidth:** **Stable quality** keeps the bitrate, and **Adaptive bandwidth** lowers it when the network can't keep up. **Sharp** in the host window gives the cleanest text.
+**Quality vs. bandwidth:** **Stable quality** keeps the bitrate, and **Adaptive bandwidth** lowers it when the network can't keep up. Each change restarts the encoder, which shows as a brief softening, so adaptive changes only for congestion that lasts several seconds, and at most every 20 seconds. Use stable unless the network really can't carry the stream. **Sharp** in the host window gives the cleanest text.
+
+**Keyframes:** a keyframe is a complete picture, and in the small burst budget used for low latency each one makes the picture soften for a moment. So there are no routine keyframes: NVIDIA GPUs refresh the picture gradually (intra-refresh), and other encoders send one every 10 seconds. When the receiver loses part of the picture, it asks for a keyframe and gets one within about half a second.
 
 **On the same network:** for the shortest path, start the host with `DK_BIND_HOST=0.0.0.0` and connect to it by its LAN address. Allow port 8765 in the firewall.
 
@@ -193,6 +196,9 @@ Set these as environment variables before starting the host (for example `$env:D
 | `DK_BITRATE` / `DK_MAXRATE` | `14M` / `20M` | Video bitrate target and peak |
 | `DK_ENCODER` | `auto` | `nvenc`, `amf`, `mf`, `qsv` or `videotoolbox` |
 | `DK_CAPTURE_DISPLAY` | saved choice | `primary`, `virtual`, `virtual-auto` or `manual` |
+| `DK_GOP` | `600` (10 s) | Frames between routine keyframes (encoders without intra-refresh) |
+| `DK_INTRA_REFRESH` | `1` | `0` turns off NVENC's gradual refresh and uses `DK_GOP` keyframes |
+| `DK_TABLET_POSTURE` | `1` | `0` leaves Windows out of tablet posture for touch receivers |
 | `DK_DISPLAY_ADAPTER_INDEX` / `DK_DISPLAY_OUTPUT_INDEX` | `0` / `0` | The display for `manual` |
 | `DK_MAC_SCREEN_INDEX` | `0` | The Mac screen to stream |
 | `DK_MAC_AUDIO_DEVICE` | `BlackHole 2ch` | Mac audio input for system sound |
