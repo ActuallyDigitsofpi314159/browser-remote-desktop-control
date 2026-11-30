@@ -37,7 +37,7 @@ except ImportError:  # Older checkouts without the display manager.
 HOST = "127.0.0.1"
 BIND_HOST = os.environ.get("DK_BIND_HOST", HOST)
 PORT = 8765
-BUILD_VERSION = "2026.11.30.2"
+BUILD_VERSION = "2026.11.30.3"
 IS_MAC = sys.platform == "darwin"
 FPS = int(os.environ.get("DK_FPS", "60"))
 WIDTH = 1366
@@ -2669,9 +2669,17 @@ async def create_session(request, params, remote_offer, requested_resolution,
                 try:
                     target = await asyncio.to_thread(set_virtual_resolution, selected, requested)
                 except RuntimeError as exc:
-                    print("[display] Keeping the current mode:", exc)
-                    selected["resolutionNote"] = str(exc)
-                    return
+                    if managed is None or not hasattr(display_manager, "add_modes"):
+                        print("[display] Keeping the current mode:", exc)
+                        selected["resolutionNote"] = str(exc)
+                        return
+                    # The first turn to a new size: MTT learns it (and restarts),
+                    # so the receiver reconnects once. Later turns are live.
+                    print(f"[display] Adding {requested[0]}x{requested[1]} to the virtual display "
+                          "(one reconnect; next time it turns without one)")
+                    await asyncio.to_thread(display_manager.add_modes, ManagedDisplay.NAME,
+                                            requested[0], requested[1], FPS, receiver_modes(screen))
+                    raise RuntimeError("the virtual display restarted with the new size")
                 current = None
                 for _ in range(30):
                     current = await asyncio.to_thread(select_capture_display)

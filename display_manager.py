@@ -213,6 +213,18 @@ class DisplayManager:
             return {"ok": True, "first": first, "display": self.display,
                     "holders": sorted(self.leases)}
 
+    def add_modes(self, name, mode):
+        """A receiver turned to a size MTT doesn't list yet: add it to MTT's
+        settings and switch to it. MTT restarts if the file changed, so the
+        stream reconnects once; after that the size is always there."""
+        with self.lock:
+            if name not in self.leases or not self.active:
+                raise RuntimeError("Only an app that is streaming the virtual display can add sizes.")
+            self.leases[name]["mode"] = mode
+            self.display = self.backend.activate(mode)
+            self.save()
+            return {"ok": True, "display": self.display}
+
     def release(self, name):
         with self.lock:
             existed = self.leases.pop(name, None) is not None
@@ -978,7 +990,7 @@ def handle_request(manager, request, token):
         return {"ok": False, "error": "Invalid display manager token."}
     command = request.get("cmd")
     name = request.get("name")
-    if command in ("acquire", "release") and (not isinstance(name, str) or not 1 <= len(name) <= 40):
+    if command in ("acquire", "release", "modes") and (not isinstance(name, str) or not 1 <= len(name) <= 40):
         return {"ok": False, "error": "A lease name of 1 to 40 characters is required."}
     try:
         if command == "acquire":
@@ -988,6 +1000,11 @@ def handle_request(manager, request, token):
             return manager.acquire(name, pid=pid, process=process, mode=mode)
         if command == "release":
             return manager.release(name)
+        if command == "modes":
+            mode = request.get("mode")
+            if not isinstance(mode, dict):
+                return {"ok": False, "error": "A mode is required."}
+            return manager.add_modes(name, mode)
         if command == "status":
             return manager.status()
         if command == "restore":
@@ -1141,6 +1158,12 @@ def acquire(name, pid=None, process=None, width=None, height=None, fps=None, mod
 
 def release(name):
     return request("release", name=name, timeout=30, start=False)
+
+
+def add_modes(name, width, height, fps=None, modes=None):
+    """Add a size (and the receiver's other likely sizes) to MTT while streaming."""
+    mode = {"width": width, "height": height, "fps": fps, "extra": modes or []}
+    return request("modes", name=name, mode=mode, timeout=60, start=False)
 
 
 def set_scale(gdi_name, percent):

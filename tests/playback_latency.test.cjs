@@ -114,20 +114,26 @@ test('fingers become numbered touch contacts and end with up or cancel', () => {
   assert.deepEqual(JSON.parse(JSON.stringify(context.touchSlots)), {90:0});
 });
 
-test('phones report their screen in the current orientation, with touch details', () => {
-  const run = (innerWidth, innerHeight, scale) => {
-    const context = vm.createContext({Math, touchDevice:true, windowsScale:scale,
+test('phones ask for the area the stream is shown in, inside the safe area', () => {
+  const run = (innerWidth, innerHeight, scale, insets) => {
+    const probe = {};
+    const context = vm.createContext({Math, Number, parseFloat, touchDevice:true, windowsScale:scale, ui:{safeProbe:probe},
+      getComputedStyle: () => insets ? {paddingTop:insets[0]+'px', paddingRight:insets[1]+'px', paddingBottom:insets[2]+'px', paddingLeft:insets[3]+'px'} : {},
       window:{devicePixelRatio:3, innerWidth, innerHeight, screen:{width:402, height:874}}});
     vm.runInContext(source('function controllerScreen(', 'function updateReceiverPixels('), context);
     return JSON.parse(JSON.stringify(context.controllerScreen()));
   };
-  assert.deepEqual(run(402, 800, null), {width:1206, height:2622, touch:true, dpr:3, modes:[[1206,2622],[2622,1206]]});
-  assert.deepEqual(run(874, 380, 200), {width:2622, height:1206, touch:true, dpr:3, scale:200, modes:[[1206,2622],[2622,1206]]});
-  const homeScreen = vm.createContext({Math, touchDevice:true, windowsScale:null,
-    window:{devicePixelRatio:3, innerWidth:402, innerHeight:812, navigator:{standalone:true}, screen:{width:402, height:874}}});
-  vm.runInContext(source('function controllerScreen(', 'function updateReceiverPixels('), homeScreen);
-  assert.deepEqual(JSON.parse(JSON.stringify(homeScreen.controllerScreen())), {width:1206, height:2436, touch:true, dpr:3, modes:[[1206,2622],[2622,1206]]},
-    'from the Home Screen, the area below the status bar');
+  const modes = [[1206,2622],[2622,1206]];
+  assert.deepEqual(run(402, 800, null), {width:1206, height:2400, touch:true, dpr:3, modes});
+  assert.deepEqual(run(874, 380, 200), {width:2622, height:1140, touch:true, dpr:3, scale:200, modes});
+  // iPhone 16 Pro from the Home Screen: Dynamic Island and home bar in portrait,
+  // the island and rounded corners on both sides in landscape.
+  assert.deepEqual(run(402, 874, null, [62, 0, 34, 0]), {width:1206, height:2334, touch:true, dpr:3, modes});
+  assert.deepEqual(run(874, 402, null, [0, 62, 21, 62]), {width:2250, height:1142, touch:true, dpr:3, modes},
+    'odd pixel counts are rounded down to even');
+  const bare = vm.createContext({});
+  vm.runInContext(source('function safeInsets(', 'function updateReceiverPixels('), bare);
+  assert.deepEqual(JSON.parse(JSON.stringify(bare.safeInsets())), {top:0, right:0, bottom:0, left:0}, 'no probe, no insets');
 });
 
 test('playback mode no longer depends on WebCodecs or encoded streams', () => {

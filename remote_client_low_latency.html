@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="dk-remote-build" content="2026.11.30.2">
+<meta name="dk-remote-build" content="2026.11.30.3">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -40,8 +40,11 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 #status{max-height:300px;margin-top:10px;overflow:auto;color:#aaa;font:12px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
 .logLine[data-level="error"]{color:#ff8f85}.logLine[data-level="success"]{color:#8fe3a0}
 /* Stream */
-#stage{position:fixed;inset:0;outline:none;background:#000;touch-action:none}
-#video{display:block;width:100vw;height:100vh;height:100dvh;object-fit:contain;user-select:none;-webkit-user-select:none;touch-action:none;-webkit-touch-callout:none}
+/* The stream stays inside the safe area: clear of the iPhone's rounded corners,
+   Dynamic Island and home bar, so taps land exactly where they look. */
+#stage{position:fixed;top:env(safe-area-inset-top);right:env(safe-area-inset-right);bottom:env(safe-area-inset-bottom);left:env(safe-area-inset-left);outline:none;background:#000;touch-action:none}
+#safeProbe{position:fixed;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+#video{display:block;width:100%;height:100%;object-fit:contain;user-select:none;-webkit-user-select:none;touch-action:none;-webkit-touch-callout:none}
 #video.nativePixels{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%)}
 #audio{display:none}
 #quickControls{position:fixed;z-index:36;top:8px;right:8px;display:flex;gap:6px}
@@ -89,7 +92,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 <details id="logBox"><summary>Connection details</summary><div id="status" role="log" aria-label="Connection log"></div></details>
 <p id="screenLine" class="muted"></p>
 </main></div>
-<div id="stage" tabindex="0"><video id="video" autoplay muted playsinline></video><audio id="audio" autoplay playsinline></audio></div>
+<div id="safeProbe" aria-hidden="true"></div><div id="stage" tabindex="0"><video id="video" autoplay muted playsinline></video><audio id="audio" autoplay playsinline></audio></div>
 <div id="quickControls" class="hidden"><button id="menu" aria-label="Open controls" title="Controls">⋮</button></div>
 <button id="fullscreenFloat" class="hidden" aria-label="Fullscreen" title="Fullscreen">⛶</button>
 <div id="notice" role="status" class="hidden"></div>
@@ -137,8 +140,8 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 </dl><p class="note" id="dNote">The sender timeline is estimated from RTP clock mapping. Capture/encode and upstream buffering are not measured by this FFmpeg pipeline. Input-to-screen latency needs a separate measurement.</p></section>
 <script>
 (function(){"use strict";
-var CLIENT_BUILD="2026.11.30.2";
-var ids=["setup","host","secret","invite","code","connectButton","statusLine","savedHost","optSound","optMenu","optScale","latencyButton","forgetButton","screenLine","closeMenu","status","stage","video","audio","audioHint","inputStatus","menu","quickControls","notice","controls","autoMouse","sound","pictureSize","diagnostics","gameMouse","keyboardSwap","scrollSpeed","scrollLabel","releaseInput","fullscreen","fullscreenFloat","disconnect","debug","dCapture","dBuild","dController","dMode","dModeNote","dEncoder","dIngress","dRtt","dOneWay","dJitter","dQueue","dBuffer","dBufferTarget","dBufferHint","dAudioBuffer","dDecode","dLocal","dTotal","dSentFps","dFps","dCallbacks","dResolution","dBitrate","dAudio","dDropped","dCodec","dPath","dInput","dHostMouse","dSetup","dState","dNote"];
+var CLIENT_BUILD="2026.11.30.3";
+var ids=["setup","host","secret","invite","code","connectButton","statusLine","savedHost","optSound","optMenu","optScale","latencyButton","forgetButton","screenLine","closeMenu","safeProbe","status","stage","video","audio","audioHint","inputStatus","menu","quickControls","notice","controls","autoMouse","sound","pictureSize","diagnostics","gameMouse","keyboardSwap","scrollSpeed","scrollLabel","releaseInput","fullscreen","fullscreenFloat","disconnect","debug","dCapture","dBuild","dController","dMode","dModeNote","dEncoder","dIngress","dRtt","dOneWay","dJitter","dQueue","dBuffer","dBufferTarget","dBufferHint","dAudioBuffer","dDecode","dLocal","dTotal","dSentFps","dFps","dCallbacks","dResolution","dBitrate","dAudio","dDropped","dCodec","dPath","dInput","dHostMouse","dSetup","dState","dNote"];
 ids.push("dVbv","dQueuePeak","dPlayback","dLocalLabel","dRate","dAudioPlayback","dControlRtt","network","clientToken");
 var ui={};ids.forEach(function(id){ui[id]=document.getElementById(id);});
 ui.clientToken.value=ui.clientToken.value||(Date.now().toString(36)+"-"+Math.random().toString(36).slice(2)+Math.random().toString(36).slice(2));ui.clientToken.setAttribute("value",ui.clientToken.value);
@@ -220,16 +223,15 @@ if(Number.isFinite(meta.processingDuration)){smooth("processing",meta.processing
 requestFrames();});}
 function videoReady(){return !!ui.video.srcObject;}
 function controllerScreen(){var ratio=window.devicePixelRatio||1,screen=window.screen||{},cssWidth=screen.width||window.innerWidth,cssHeight=screen.height||window.innerHeight;
-// Opened from the Home Screen, the page is the whole visible area (below the
-// iPhone status bar in portrait): ask for exactly that. In a browser tab, use
-// the screen; iOS reports its portrait size in both orientations.
-var standalone=window.navigator&&window.navigator.standalone===true||!!(window.matchMedia&&window.matchMedia("(display-mode: standalone)").matches);
-if(touchDevice&&standalone&&window.innerWidth>0&&window.innerHeight>0){cssWidth=window.innerWidth;cssHeight=window.innerHeight;}
-else if(touchDevice&&(window.innerWidth>window.innerHeight)!==(cssWidth>cssHeight)){var swap=cssWidth;cssWidth=cssHeight;cssHeight=swap;}
+// Phones and tablets ask for exactly the area the stream is shown in: the
+// visible page minus the safe-area insets (rounded corners, Dynamic Island,
+// home bar). innerWidth/innerHeight follow the orientation, unlike screen.
+if(touchDevice&&window.innerWidth>0&&window.innerHeight>0){var inset=safeInsets();cssWidth=window.innerWidth-inset.left-inset.right;cssHeight=window.innerHeight-inset.top-inset.bottom;}
 var width=Math.round(cssWidth*ratio),height=Math.round(cssHeight*ratio);width-=width%2;height-=height%2;var size={width:Math.max(320,Math.min(8192,width)),height:Math.max(200,Math.min(4320,height))};if(touchDevice){size.touch=true;size.dpr=ratio;if(windowsScale){size.scale=windowsScale;}
 // The whole screen both ways round: sizes the phone may turn to, which the
 // host adds to the virtual display up front.
 var fullWidth=Math.round((screen.width||cssWidth)*ratio),fullHeight=Math.round((screen.height||cssHeight)*ratio);fullWidth-=fullWidth%2;fullHeight-=fullHeight%2;if(Math.min(fullWidth,fullHeight)>=320&&Math.max(fullWidth,fullHeight)<=8192){size.modes=[[fullWidth,fullHeight],[fullHeight,fullWidth]];}}return size;}
+function safeInsets(){var none={top:0,right:0,bottom:0,left:0};try{var style=getComputedStyle(ui.safeProbe),value=function(side){var number=parseFloat(style["padding"+side]);return Number.isFinite(number)&&number>0?number:0;};return{top:value("Top"),right:value("Right"),bottom:value("Bottom"),left:value("Left")};}catch(e){return none;}}
 function updateReceiverPixels(){var size=controllerScreen();ui.screenLine.textContent="This screen: "+size.width+" × "+size.height+" pixels"+(touchDevice?", touch":"")+". Build "+CLIENT_BUILD+".";}
 function placeFullscreenButton(){
 var floating=false,point=null,buttonSize=36,gap=6;

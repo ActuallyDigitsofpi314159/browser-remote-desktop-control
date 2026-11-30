@@ -90,6 +90,16 @@ class LeaseRules(unittest.TestCase):
         self.assertFalse(m.active)
         self.assertEqual(m.backend.calls[-1], ("restore", {"paths": 2, "modes": 4, "data": "normal-layout"}, True))
 
+    def test_a_turned_receiver_adds_its_new_size_while_streaming(self):
+        m = manager()
+        with self.assertRaises(RuntimeError):
+            m.add_modes("dk-remote", {"width": 2250, "height": 1142})
+        m.acquire("dk-remote", pid=100, mode={"width": 1206, "height": 2334, "fps": 60})
+        reply = m.add_modes("dk-remote", {"width": 2250, "height": 1142, "fps": 60})
+        self.assertTrue(reply["ok"])
+        self.assertEqual(m.backend.calls[-1], ("activate", {"width": 2250, "height": 1142, "fps": 60}))
+        self.assertEqual(m.leases["dk-remote"]["mode"]["width"], 2250, "re-applied after hot-plug")
+
     def test_reacquiring_the_same_name_is_still_the_first_stream(self):
         m = manager()
         m.acquire("sunshine", process="sunshine.exe")

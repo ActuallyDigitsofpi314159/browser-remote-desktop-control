@@ -56,7 +56,8 @@ The host window shows a **Connection blob**. Treat it like a password: it contai
 On an iPhone, iPad or Android device, Windows behaves like a touchscreen. The stream matches the device's resolution and turns with it.
 
 - **Touch:** tap to click, drag, long-press for right-click, and two-finger scroll and pinch where apps support them.
-- **Rotation:** turn the device and Windows turns with it, without reconnecting (with **virtual-auto**).
+- **Rotation:** turn the device and Windows turns with it (with **virtual-auto**). The first time a device turns to a new size, the virtual display learns that size and the stream reconnects once; after that it turns without reconnecting.
+- **Screen edges:** the stream stays inside the safe area, clear of the rounded corners, the camera cut-out and the home bar, so nothing is hidden and taps land where they look. Windows gets exactly that size, so nothing is squashed; the edges stay black.
 - **Text size:** Windows scaling on the streamed display is raised so text is readable (250% on a 3× iPhone, 150% on a 2× screen). For smaller text and more room, choose a size under **Settings → Windows text size** before connecting. Computers and Chromebooks keep the scale Windows already uses.
 - **Tablet posture:** while a phone or tablet streams, Windows is told it's a tablet, like a 2-in-1 with its keyboard folded away, so it uses its touch-friendly taskbar and spacing. It goes back a few seconds after the stream ends. Some desktop PCs ignore it. Turn it off with `DK_TABLET_POSTURE=0`.
 - **Typing:** use the Windows touch keyboard. In Windows 11, set **Settings → Time & language → Typing → Touch keyboard → Show the touch keyboard** to **Always**.
@@ -64,7 +65,7 @@ On an iPhone, iPad or Android device, Windows behaves like a touchscreen. The st
 
 **Fullscreen on iPhone:** Safari on iPhone can't make web pages fullscreen. Instead, open the host's address and tap **Share → Add to Home Screen**, then paste the blob once in the app it opens (it keeps its own storage, separate from Safari's). Opened from that icon, DK Remote fills the screen, apart from the status bar in portrait. iPads and Android phones also have the **Fullscreen** control.
 
-Matching the device's size and orientation needs the Windows virtual display with **virtual-auto** ([below](#automatic-switching-virtual-auto)). It adds the device's resolution in both orientations by itself. On a physical monitor, the picture is fitted to the phone with black bars.
+Matching the device's size and orientation needs the Windows virtual display with **virtual-auto** ([below](#automatic-switching-virtual-auto)). It adds the device's resolutions by itself. On a physical monitor, the picture is fitted to the phone with black bars.
 
 ## Choosing what to stream
 
