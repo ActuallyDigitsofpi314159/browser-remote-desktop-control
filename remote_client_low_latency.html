@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="dk-remote-build" content="2026.11.30.3">
+<meta name="dk-remote-build" content="2026.11.30.4">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -85,7 +85,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 <p class="muted">With it off, open the menu by holding Alt for half a second, or by touching the screen with four fingers.</p>
 <label for="network">Bandwidth</label>
 <select id="network"><option value="stable">Stable quality</option><option value="adaptive">Adaptive (for slow or busy networks)</option></select>
-<label for="optScale">Windows text size on phones and tablets</label>
+<label for="optScale">Windows text size</label>
 <select id="optScale"><option value="">Automatic</option><option value="100">100%</option><option value="125">125%</option><option value="150">150%</option><option value="175">175%</option><option value="200">200%</option><option value="225">225%</option><option value="250">250%</option><option value="300">300%</option></select>
 <div class="row"><button id="latencyButton" type="button">Test connection speed</button><button id="forgetButton" type="button">Forget saved connection</button></div>
 </details>
@@ -140,7 +140,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 </dl><p class="note" id="dNote">The sender timeline is estimated from RTP clock mapping. Capture/encode and upstream buffering are not measured by this FFmpeg pipeline. Input-to-screen latency needs a separate measurement.</p></section>
 <script>
 (function(){"use strict";
-var CLIENT_BUILD="2026.11.30.3";
+var CLIENT_BUILD="2026.11.30.4";
 var ids=["setup","host","secret","invite","code","connectButton","statusLine","savedHost","optSound","optMenu","optScale","latencyButton","forgetButton","screenLine","closeMenu","safeProbe","status","stage","video","audio","audioHint","inputStatus","menu","quickControls","notice","controls","autoMouse","sound","pictureSize","diagnostics","gameMouse","keyboardSwap","scrollSpeed","scrollLabel","releaseInput","fullscreen","fullscreenFloat","disconnect","debug","dCapture","dBuild","dController","dMode","dModeNote","dEncoder","dIngress","dRtt","dOneWay","dJitter","dQueue","dBuffer","dBufferTarget","dBufferHint","dAudioBuffer","dDecode","dLocal","dTotal","dSentFps","dFps","dCallbacks","dResolution","dBitrate","dAudio","dDropped","dCodec","dPath","dInput","dHostMouse","dSetup","dState","dNote"];
 ids.push("dVbv","dQueuePeak","dPlayback","dLocalLabel","dRate","dAudioPlayback","dControlRtt","network","clientToken");
 var ui={};ids.forEach(function(id){ui[id]=document.getElementById(id);});
@@ -163,9 +163,11 @@ var scrollSpeed=1,wheelPending=null,wheelTimer=null;
 var nativePixels=true,lastRequestedScreen=null;
 // Playback asks the host for a zero playout delay: the browser's own WebRTC
 // decoder renders each frame as soon as it is decoded. Only when the path goes
-// through a TURN relay, which adds jitter, does the receiver ask for up to
-// 40 ms of smoothing. Keyframe recovery and frame-dependency checks still apply.
-var relaySmoothing=null,iceServers=null,turnAvailable=false;
+// through a TURN relay or over the internet (anything but host-to-host on the
+// home network), or when the browser starts dropping frames, does the receiver
+// ask for up to 40 ms of smoothing: bursts of frames shown the moment they
+// arrive look like 20 FPS even when 60 arrive. Keyframe recovery and frame-dependency checks still apply.
+var relaySmoothing=null,smoothReason="",choppy=false,dropWatch=null,iceServers=null,turnAvailable=false;
 // Phones and tablets: fingers act as a Windows touchscreen, the stream opens
 // in this tab, and the host matches the screen's orientation and size.
 var touchDevice=!!(window.matchMedia&&window.matchMedia("(pointer: coarse)").matches&&("ontouchstart" in window||navigator.maxTouchPoints>0));
@@ -227,7 +229,7 @@ function controllerScreen(){var ratio=window.devicePixelRatio||1,screen=window.s
 // visible page minus the safe-area insets (rounded corners, Dynamic Island,
 // home bar). innerWidth/innerHeight follow the orientation, unlike screen.
 if(touchDevice&&window.innerWidth>0&&window.innerHeight>0){var inset=safeInsets();cssWidth=window.innerWidth-inset.left-inset.right;cssHeight=window.innerHeight-inset.top-inset.bottom;}
-var width=Math.round(cssWidth*ratio),height=Math.round(cssHeight*ratio);width-=width%2;height-=height%2;var size={width:Math.max(320,Math.min(8192,width)),height:Math.max(200,Math.min(4320,height))};if(touchDevice){size.touch=true;size.dpr=ratio;if(windowsScale){size.scale=windowsScale;}
+var width=Math.round(cssWidth*ratio),height=Math.round(cssHeight*ratio);width-=width%2;height-=height%2;var size={width:Math.max(320,Math.min(8192,width)),height:Math.max(200,Math.min(4320,height)),dpr:ratio};if(windowsScale){size.scale=windowsScale;}if(touchDevice){size.touch=true;
 // The whole screen both ways round: sizes the phone may turn to, which the
 // host adds to the virtual display up front.
 var fullWidth=Math.round((screen.width||cssWidth)*ratio),fullHeight=Math.round((screen.height||cssHeight)*ratio);fullWidth-=fullWidth%2;fullHeight-=fullHeight%2;if(Math.min(fullWidth,fullHeight)>=320&&Math.max(fullWidth,fullHeight)<=8192){size.modes=[[fullWidth,fullHeight],[fullHeight,fullWidth]];}}return size;}
@@ -264,13 +266,13 @@ function startStats(){stopStats();lastStatsAt=Date.now();lastVideoProgressAt=Dat
 if(!pc){return;}var connection=pc,wallNow=Date.now();if(statsInFlight){if(wallNow-lastStatsAt>8000&&!document.hidden){scheduleReconnect("Receiver statistics stopped responding.");}return;}if(wallNow-lastStatsAt>12000&&!document.hidden){scheduleReconnect("Controller resumed after sleep.");return;}lastStatsAt=wallNow;statsInFlight=true;
 connection.getStats().then(function(reports){if(connection!==pc){return;}var inbound=null,audioInbound=null,pair=null,transport=null;
 reports.forEach(function(report){if(report.type==="inbound-rtp"&&(report.kind==="video"||report.mediaType==="video")){inbound=report;}if(report.type==="inbound-rtp"&&(report.kind==="audio"||report.mediaType==="audio")){audioInbound=report;}if(report.type==="candidate-pair"&&report.state==="succeeded"&&(report.selected||report.nominated)){pair=report;}if(report.type==="transport"&&report.selectedCandidatePairId){transport=report;}});
-if(transport){pair=reports.get(transport.selectedCandidatePairId)||pair;}if(pair){if(Number.isFinite(pair.currentRoundTripTime)){smooth("iceRtt",pair.currentRoundTripTime*1000);}var local=reports.get(pair.localCandidateId),remote=reports.get(pair.remoteCandidateId);metrics.path=(local?local.candidateType:"?")+" \u2192 "+(remote?remote.candidateType:"?")+" / "+(local?local.protocol:"?");var relayed=!!(local&&local.candidateType==="relay"||remote&&remote.candidateType==="relay");if(relaySmoothing!==relayed&&control&&control.readyState==="open"){relaySmoothing=relayed;sendControl({type:"smoothing",relay:relayed});if(relayed){put("status","Connected through the TURN relay; allowing up to 40 ms of jitter smoothing.");}}}
+if(transport){pair=reports.get(transport.selectedCandidatePairId)||pair;}if(pair){if(Number.isFinite(pair.currentRoundTripTime)){smooth("iceRtt",pair.currentRoundTripTime*1000);}var local=reports.get(pair.localCandidateId),remote=reports.get(pair.remoteCandidateId);metrics.path=(local?local.candidateType:"?")+" \u2192 "+(remote?remote.candidateType:"?")+" / "+(local?local.protocol:"?");var relayed=!!(local&&local.candidateType==="relay"||remote&&remote.candidateType==="relay");var lan=!!(local&&remote&&local.candidateType==="host"&&remote.candidateType==="host");smoothReason=relayed?"TURN relay":!lan&&local&&remote?"internet path":choppy?"uneven frames":"";var wanted=!!smoothReason;if(relaySmoothing!==wanted&&control&&control.readyState==="open"){relaySmoothing=wanted;sendControl({type:"smoothing",relay:wanted});if(wanted){logLine("Smoothing frame timing (up to 40 ms) for the "+smoothReason+".");}}}
 if(inbound){var now=inbound.timestamp,bytes=inbound.bytesReceived||0,decoded=inbound.framesDecoded||0,received=inbound.framesReceived,emitted=inbound.jitterBufferEmittedCount||0,packets=inbound.packetsReceived||0,lost=inbound.packetsLost||0;
 if(previous&&previous.ssrc===inbound.ssrc&&now>previous.time){var seconds=(now-previous.time)/1000;if(seconds>0){smooth("bitrate",(bytes-previous.bytes)*8/seconds/1000000);if(Number.isFinite(received)&&Number.isFinite(previous.received)&&received>=previous.received){smooth("receivedFps",(received-previous.received)/seconds);}if(decoded>=previous.decoded){smooth("decodedFps",(decoded-previous.decoded)/seconds);}if(decoded>previous.decoded){lastVideoProgressAt=Date.now();if(Number.isFinite(inbound.totalDecodeTime)){smooth("decode",(inbound.totalDecodeTime-previous.decode)/(decoded-previous.decoded)*1000);}}if(emitted>previous.emitted&&Number.isFinite(inbound.jitterBufferDelay)){smooth("buffer",(inbound.jitterBufferDelay-previous.buffer)/(emitted-previous.emitted)*1000);if(Number.isFinite(inbound.jitterBufferTargetDelay)&&Number.isFinite(previous.target)){smooth("bufferTarget",(inbound.jitterBufferTargetDelay-previous.target)/(emitted-previous.emitted)*1000);}if(Number.isFinite(inbound.jitterBufferMinimumDelay)&&Number.isFinite(previous.minimum)){smooth("bufferMinimum",(inbound.jitterBufferMinimumDelay-previous.minimum)/(emitted-previous.emitted)*1000);}}
 var lostDelta=Math.max(0,lost-previous.lost),packetDelta=Math.max(0,packets-previous.packets);sendControl({type:"network_stats",lossFraction:lostDelta/Math.max(1,lostDelta+packetDelta),rttMs:pair&&Number.isFinite(pair.currentRoundTripTime)?pair.currentRoundTripTime*1000:null});
 }}else if(!previous||previous.ssrc!==inbound.ssrc){lastVideoProgressAt=Date.now();}
 previous={ssrc:inbound.ssrc,time:now,bytes:bytes,received:received,decoded:decoded,packets:packets,lost:lost,decode:inbound.totalDecodeTime||0,buffer:inbound.jitterBufferDelay||0,emitted:emitted,target:inbound.jitterBufferTargetDelay,minimum:inbound.jitterBufferMinimumDelay};
-metrics.jitter=Number.isFinite(inbound.jitter)?inbound.jitter*1000:null;metrics.fps=Number.isFinite(inbound.framesPerSecond)?inbound.framesPerSecond:metrics.decodedFps;metrics.width=inbound.frameWidth||ui.video.videoWidth;metrics.height=inbound.frameHeight||ui.video.videoHeight;metrics.dropped=inbound.framesDropped;metrics.loss=inbound.packetsLost;
+metrics.jitter=Number.isFinite(inbound.jitter)?inbound.jitter*1000:null;metrics.fps=Number.isFinite(inbound.framesPerSecond)?inbound.framesPerSecond:metrics.decodedFps;metrics.width=inbound.frameWidth||ui.video.videoWidth;metrics.height=inbound.frameHeight||ui.video.videoHeight;metrics.dropped=inbound.framesDropped;if(Number.isFinite(inbound.framesDropped)){if(dropWatch&&decoded-dropWatch.decoded>=30&&inbound.framesDropped-dropWatch.dropped>(decoded-dropWatch.decoded)*0.08){choppy=true;}dropWatch={dropped:inbound.framesDropped,decoded:decoded};}metrics.loss=inbound.packetsLost;
 var codec=reports.get(inbound.codecId);metrics.codec=codec?codec.mimeType.replace("video/",""):"H.264";metrics.decoder=(inbound.decoderImplementation||"browser")+(inbound.powerEfficientDecoder===true?" / efficient":inbound.powerEfficientDecoder===false?" / software or inefficient":"");
 if(!document.hidden&&connection.connectionState==="connected"&&Date.now()-lastVideoProgressAt>8000){scheduleReconnect("Video stopped progressing.");return;}
 }
@@ -287,7 +289,7 @@ put("dCapture",hostInfo?(hostInfo.displayName||"host display")+" / screen "+host
 put("dEncoder",hostInfo?(hostInfo.captureMode+" → "+(hostInfo.encoder||"H.264 hardware"))+" / "+hostInfo.fps+" target FPS / GOP "+hostInfo.gop+(hostInfo.multipass?" / multipass "+hostInfo.multipass:"")+(hostInfo.videoPipe?" / "+hostInfo.videoPipe:""):"--");
 var vbv=hostInfo?bitrateBits(hostInfo.vbvBuffer):NaN,ceiling=hostInfo?bitrateBits(hostInfo.rateMode==="cbr"?hostInfo.bitrate:hostInfo.maxrate):NaN;
 put("dVbv",Number.isFinite(vbv)&&ceiling>0?ms(vbv/ceiling*1000,1)+" at peak bitrate":"--");
-put("dPlayback",(relaySmoothing?"Up to 40 ms smoothing (TURN relay)":"Zero playout delay")+" / browser decoder");
+put("dPlayback",(relaySmoothing?"Up to 40 ms smoothing ("+smoothReason+")":"Zero playout delay")+" / browser decoder");
 
 put("dIngress",ms(metrics.ingress));put("dRtt",ms(rtt));put("dControlRtt",ms(controlRtt));put("dOneWay",Number.isFinite(rtt)?"≈ "+ms(rtt/2):"--");
 put("dJitter",ms(metrics.jitter,1));put("dBuffer",ms(metrics.buffer,1));put("dDecode",ms(metrics.decode,1));put("dLocal",ms(metrics.local));
@@ -334,7 +336,7 @@ if(typeof fetch!=="function"){return Promise.resolve(stun);}var abort=typeof Abo
 return fetch(host+"/ice",{method:"POST",mode:"cors",cache:"no-store",signal:abort?abort.signal:undefined,headers:{"Content-Type":"application/json","X-Remote-Secret":secret,"X-Remote-Host":new URL(host).host.toLowerCase()},body:"{}"}).then(function(response){if(!response.ok){throw new Error("HTTP "+response.status);}return response.json();}).then(function(data){clearTimeout(timer);var servers=Array.isArray(data.iceServers)&&data.iceServers.length?data.iceServers:stun;turnAvailable=data.relay===true||data.hostRelay===true;put("status",data.hostRelay===true?"The host can relay through its Pi; that is used only if a direct link fails.":data.relay===true?"TURN relay available; it is used only if peer-to-peer fails.":"No TURN relay on the host; connecting peer-to-peer."+(data.error?" (Relay error: "+data.error+")":""));iceServers={host:host,at:Date.now(),servers:servers};return servers;}).catch(function(){clearTimeout(timer);turnAvailable=false;return stun;});}
 function startPeer(details,host,secret,deviceScreen,servers){
 put("status","Creating WebRTC peer; hardware H.264 video, speaker audio, control and pointer channels.");
-pc=new RTCPeerConnection({iceServers:servers,bundlePolicy:"max-bundle"});var connection=pc;relaySmoothing=null;connection.addTransceiver("video",{direction:"recvonly"});connection.addTransceiver("audio",{direction:"recvonly"});
+pc=new RTCPeerConnection({iceServers:servers,bundlePolicy:"max-bundle"});var connection=pc;relaySmoothing=null;choppy=false;dropWatch=null;connection.addTransceiver("video",{direction:"recvonly"});connection.addTransceiver("audio",{direction:"recvonly"});
 control=pc.createDataChannel("control",{ordered:true});pointer=pc.createDataChannel("pointer",{ordered:false,maxRetransmits:0});
 connectionTimer=setTimeout(function(){if(connection===pc){scheduleReconnect("Timed out waiting for video. Check that the host is running and its capture/encoder is working. If signaling succeeded, check WebRTC UDP/STUN access on both networks.");}},35000);
 pc.onicecandidate=function(event){if(connection===pc&&event.candidate){put("status","ICE candidate available: "+(event.candidate.type||"unknown")+" / "+(event.candidate.protocol||"UDP")+".");}};

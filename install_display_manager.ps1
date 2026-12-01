@@ -87,3 +87,4 @@ Write-Host ''
 Write-Host "In DK Remote choose Capture display 'virtual-auto'."
 Write-Host 'Test now:   .\.venv\Scripts\python.exe display_manager.py test 10'
 Write-Host 'Emergency:  Ctrl+Alt+Shift+F12 restores the physical monitors (or restart the PC).'
+Write-Host 'Away mode:  Ctrl+Alt+Shift+F11 keeps the monitors off (virtual display only) until you press it again.'

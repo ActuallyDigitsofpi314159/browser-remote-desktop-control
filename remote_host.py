@@ -37,7 +37,7 @@ except ImportError:  # Older checkouts without the display manager.
 HOST = "127.0.0.1"
 BIND_HOST = os.environ.get("DK_BIND_HOST", HOST)
 PORT = 8765
-BUILD_VERSION = "2026.11.30.3"
+BUILD_VERSION = "2026.11.30.4"
 IS_MAC = sys.platform == "darwin"
 FPS = int(os.environ.get("DK_FPS", "60"))
 WIDTH = 1366
@@ -132,48 +132,38 @@ TABLET_RESTORE_FILE = BASE / "remote_tablet_restore.json"
 SLATE_KEY = r"SYSTEM\CurrentControlSet\Control\PriorityControl"
 
 
-def set_tablet_posture(on, restore_file=None):
-    """Windows' tablet posture, as when a 2-in-1's keyboard folds away (bigger,
-    touch-friendly taskbar and spacing). Phones get it while they stream.
+tablet_state = {"on": False}
 
-    Windows reads it from ConvertibleSlateMode (0 = tablet), which 2-in-1
-    hardware normally sets. The old value is kept in a file so a crash still
-    restores it at the next start. Returns True if anything changed."""
-    if os.name != "nt":
+
+def _set_tablet_direct(on, restore_file=None):
+    # Older setups without the display manager. Needs administrator rights.
+    if display_manager is None:
         return False
-    import winreg
-    restore_file = restore_file or TABLET_RESTORE_FILE
-    try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, SLATE_KEY, 0,
-                            winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
+    return display_manager.set_tablet_posture(on, restore_file or TABLET_RESTORE_FILE)
+
+
+def set_tablet_posture(on):
+    """Windows' tablet posture (bigger, touch-friendly taskbar and spacing)
+    while a phone streams. The setting is in HKLM, so the display manager,
+    which runs with administrator rights, changes it. Returns True if it is
+    now in the requested state."""
+    if os.name != "nt" or display_manager is None:
+        return False
+    errors = []
+    for change in (display_manager.tablet, _set_tablet_direct):
+        try:
+            change(on)
+            tablet_state["on"] = bool(on)
             if on:
-                if not restore_file.exists():
-                    try:
-                        old = winreg.QueryValueEx(key, "ConvertibleSlateMode")[0]
-                    except FileNotFoundError:
-                        old = None
-                    restore_file.write_text(json.dumps({"old": old}), encoding="utf-8")
-                winreg.SetValueEx(key, "ConvertibleSlateMode", 0, winreg.REG_DWORD, 0)
-            else:
-                if not restore_file.exists():
-                    return False
-                old = json.loads(restore_file.read_text(encoding="utf-8")).get("old")
-                if old is None:
-                    try:
-                        winreg.DeleteValue(key, "ConvertibleSlateMode")
-                    except FileNotFoundError:
-                        pass
-                else:
-                    winreg.SetValueEx(key, "ConvertibleSlateMode", 0, winreg.REG_DWORD, int(old))
-                restore_file.unlink()
-    except (OSError, ValueError) as exc:
-        print("[display] Could not change Windows' tablet posture:", exc)
-        return False
-    result = ctypes.c_size_t()
-    ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "ConvertibleSlateModeChanged",
-                                             0x0002, 1000, ctypes.byref(result))
-    print("[display] Windows tablet posture", "on for the touch receiver" if on else "off")
-    return True
+                print("[display] Windows tablet posture on for the touch receiver")
+            return True
+        except (OSError, RuntimeError, ValueError) as exc:
+            errors.append(exc)
+    if on:
+        print("[display] Could not turn on Windows' tablet posture (it needs administrator rights). "
+              "Run install_display_manager.ps1 as administrator so the display manager can do it:",
+              errors[-1])
+    return False
 
 
 async def tablet_posture_off_soon():
@@ -218,7 +208,8 @@ mouse = MouseController()
 escape_task = None
 PLAYOUT_URI = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
 # Playback renders each frame as soon as it is decoded (zero playout delay).
-# Over a TURN relay the receiver asks for up to this much jitter smoothing.
+# Over the internet, a TURN relay, or when frames drop, the receiver asks for
+# up to this much jitter smoothing.
 # This is a browser hint, not a fixed queue or an enforced latency ceiling.
 PLAYOUT_MAX_MS = max(0, min(40950, int(os.environ.get("DK_PLAYOUT_MAX_MS", "40")))) // 10 * 10
 HOST_QUEUE_MS = max(0, int(os.environ.get("DK_HOST_QUEUE_MS", "50")))
@@ -910,11 +901,21 @@ def inject_virtual_key(vk, down):
     if os.name != "nt":
         (keyboard.press if down else keyboard.release)(KeyCode.from_vk(vk))
         return
-    scan = ctypes.windll.user32.MapVirtualKeyW(vk, 0)
+    scan = ctypes.windll.user32.MapVirtualKeyW(vk, 0)  # MAPVK_VK_TO_VSC
     extended = vk in {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
                       0x2D, 0x2E, 0x5B, 0x5C, 0x5D, 0x6F, 0x90, 0xA3, 0xA5}
     flags = (0 if down else 0x0002) | (0x0001 if extended else 0)
-    event = KeyInput(1, KeyInputUnion(ki=KeyboardInput(vk, scan, flags, 0, 0)))
+    # Games such as Roblox read the keyboard's scan codes (raw input), and
+    # ignore keys sent only as virtual-key codes: send it as a key press,
+    # the way a real keyboard does. Keys without a scan code keep the VK, as
+    # do Pause, Print Screen and Num Lock, whose scan codes are ambiguous.
+    if vk in (0x13, 0x2C, 0x90):
+        scan_only = False
+    else:
+        scan_only = bool(scan)
+    if scan_only:
+        flags |= 0x0008  # KEYEVENTF_SCANCODE
+    event = KeyInput(1, KeyInputUnion(ki=KeyboardInput(0 if scan_only else vk, scan, flags, 0, 0)))
     inject_event(event)
 
 
@@ -1059,6 +1060,29 @@ def host_mouse_state(selected=None):
     on_stream = (clip.right > bounds[0] and clip.left < bounds[2] and
                  clip.bottom > bounds[1] and clip.top < bounds[3])
     return {"locked": bool(confined and on_stream), "method": "Windows cursor clipping"}
+
+
+def move_mouse_to(position):
+    """Move the cursor the way a mouse (or tablet) does.
+
+    SetCursorPos only places the cursor: games that read raw mouse input,
+    such as Roblox, never see it move and ignore clicks on their buttons.
+    An absolute SendInput move is a real mouse event; SetCursorPos after it
+    corrects the rounding of Windows' 0-65535 coordinates."""
+    if os.name != "nt":
+        mouse.position = position
+        return
+    user32 = ctypes.windll.user32
+    left, top = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
+    width, height = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
+    if width > 1 and height > 1:
+        nx = round((position[0] - left) * 65535 / (width - 1))
+        ny = round((position[1] - top) * 65535 / (height - 1))
+        flags = 0x0001 | 0x8000 | 0x4000  # MOVE | ABSOLUTE | VIRTUALDESK
+        inject_event(Input(0, InputUnion(mi=MouseInput(max(0, min(65535, nx)), max(0, min(65535, ny)),
+                                                       0, flags, 0, 0))))
+    if not user32.SetCursorPos(*position):
+        raise RuntimeError("Windows blocked cursor movement; run the host as administrator.")
 
 
 def move_mouse_relative(dx, dy):
@@ -1417,61 +1441,98 @@ class SpeakerLoopbackTrack(MediaStreamTrack):
             self.queue.get_nowait()
         self.queue.put_nowait(data)
 
+    def _open_source(self, sc):
+        if IS_MAC:
+            microphone = sc.get_microphone(MAC_AUDIO_DEVICE)
+            if microphone is None:
+                raise RuntimeError(f"Mac audio input {MAC_AUDIO_DEVICE!r} was not found. Install BlackHole 2ch.")
+            return microphone, microphone.name, None
+        speaker = sc.default_speaker()
+        if speaker is None:
+            raise RuntimeError("Windows has no default playback device")
+        microphone = sc.get_microphone(speaker.id, include_loopback=True)
+        if microphone is None or not microphone.isloopback:
+            raise RuntimeError("WASAPI loopback for the default speaker was not found")
+        return microphone, speaker.name, speaker.id
+
+    def _default_speaker_id(self, sc):
+        try:
+            speaker = sc.default_speaker()
+            return speaker.id if speaker is not None else None
+        except Exception:
+            return None
+
     def _capture(self):
+        """Capture the default speaker, and follow it when it changes.
+
+        Turning the monitors off removes their HDMI/DisplayPort speakers, so
+        Windows picks another default device; a capture left on the old one
+        would be silent, or fail and end the sound for the whole stream. The
+        capture reopens on the new default (and after errors) instead."""
         try:
             import soundcard as sc
             import numpy as np
-            if IS_MAC:
-                microphone = sc.get_microphone(MAC_AUDIO_DEVICE)
-                if microphone is None:
-                    raise RuntimeError(f"Mac audio input {MAC_AUDIO_DEVICE!r} was not found. Install BlackHole 2ch.")
-                self.device = microphone.name
-            else:
-                speaker = sc.default_speaker()
-                if speaker is None:
-                    raise RuntimeError("Windows has no default playback device")
-                microphone = sc.get_microphone(speaker.id, include_loopback=True)
-                if microphone is None or not microphone.isloopback:
-                    raise RuntimeError("WASAPI loopback for the default speaker was not found")
-                self.device = speaker.name
-            print("[audio] Capturing host audio source:", self.device)
-            # WASAPI may ignore the requested blocksize. Keep the queue bounded
-            # so delayed capture never accumulates stale sound.
-            with microphone.recorder(samplerate=self.RATE, channels=2, blocksize=960) as recorder:
-                pending = np.empty((0, 2), dtype="float32")
-                capture_pts = 0
-                clock_origin = time.monotonic()
-                while not self.stopping.is_set():
-                    # Read the available WASAPI data, rather than building an
-                    # additional fixed-size SoundCard backlog under host load.
-                    samples = recorder.record(numframes=None)
-                    if not len(samples):
-                        continue
-                    samples = np.nan_to_num(samples, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
-                    now = time.monotonic()
-                    self.last_capture = now
-                    self.level = min(1.0, float(np.max(np.abs(samples))))
-                    pending = np.concatenate((pending, samples), axis=0)
-                    # Keep the audio clock advancing across discarded chunks.
-                    # Re-anchor after a device/capture stall, not every read.
-                    wall_pts = round((now - clock_origin) * self.RATE) - len(pending)
-                    if wall_pts - capture_pts > self.RATE // 10:
-                        capture_pts = wall_pts
-                    discard = max(0, len(pending) // self.SAMPLES - 2) * self.SAMPLES
-                    if discard:
-                        pending = pending[discard:]
-                        capture_pts += discard
-                    while len(pending) >= self.SAMPLES:
-                        block, pending = pending[:self.SAMPLES], pending[self.SAMPLES:]
-                        pcm = (np.clip(block, -1, 1) * 32767).astype("<i2", copy=False)
-                        self.publish((capture_pts, pcm.tobytes()))
-                        capture_pts += self.SAMPLES
-                        self.captured += 1
         except Exception as exc:
-            if not self.stopping.is_set():
+            self.error = str(exc)
+            print("[audio] Loopback unavailable:", repr(exc))
+            self.publish(None)
+            return
+        capture_pts = 0
+        clock_origin = time.monotonic()
+        failures = 0
+        while not self.stopping.is_set():
+            try:
+                microphone, name, device_id = self._open_source(sc)
+                self.device = name
+                print("[audio] Capturing host audio source:", self.device)
+                # WASAPI may ignore the requested blocksize. Keep the queue bounded
+                # so delayed capture never accumulates stale sound.
+                with microphone.recorder(samplerate=self.RATE, channels=2, blocksize=960) as recorder:
+                    self.error = None
+                    failures = 0
+                    pending = np.empty((0, 2), dtype="float32")
+                    next_check = time.monotonic() + 2
+                    while not self.stopping.is_set():
+                        if device_id is not None and time.monotonic() >= next_check:
+                            next_check = time.monotonic() + 2
+                            current = self._default_speaker_id(sc)
+                            if current is not None and current != device_id:
+                                print("[audio] Windows changed the default speaker; following it.")
+                                break
+                        # Read the available WASAPI data, rather than building an
+                        # additional fixed-size SoundCard backlog under host load.
+                        samples = recorder.record(numframes=None)
+                        if not len(samples):
+                            time.sleep(0.002)
+                            continue
+                        samples = np.nan_to_num(samples, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
+                        now = time.monotonic()
+                        self.last_capture = now
+                        self.level = min(1.0, float(np.max(np.abs(samples))))
+                        pending = np.concatenate((pending, samples), axis=0)
+                        # Keep the audio clock advancing across discarded chunks.
+                        # Re-anchor after a device/capture stall, not every read.
+                        wall_pts = round((now - clock_origin) * self.RATE) - len(pending)
+                        if wall_pts - capture_pts > self.RATE // 10:
+                            capture_pts = wall_pts
+                        discard = max(0, len(pending) // self.SAMPLES - 2) * self.SAMPLES
+                        if discard:
+                            pending = pending[discard:]
+                            capture_pts += discard
+                        while len(pending) >= self.SAMPLES:
+                            block, pending = pending[:self.SAMPLES], pending[self.SAMPLES:]
+                            pcm = (np.clip(block, -1, 1) * 32767).astype("<i2", copy=False)
+                            self.publish((capture_pts, pcm.tobytes()))
+                            capture_pts += self.SAMPLES
+                            self.captured += 1
+            except Exception as exc:
+                if self.stopping.is_set():
+                    break
+                failures += 1
                 self.error = str(exc)
-                print("[audio] Loopback stopped:", repr(exc))
-                self.publish(None)
+                if failures in (1, 5) or failures % 30 == 0:
+                    print("[audio] Loopback stopped, retrying:", repr(exc))
+                self.stopping.wait(min(3.0, 0.5 * failures))
 
     async def recv(self):
         if not self.started:
@@ -2121,11 +2182,7 @@ def _handle_control_message(channel, raw, track=None, selected=None, audio=None,
             else:
                 sw, sh = screen_size()
                 position = (round(x * max(0, sw - 1)), round(y * max(0, sh - 1)))
-            if os.name == "nt":
-                if not ctypes.windll.user32.SetCursorPos(*position):
-                    raise RuntimeError("Windows blocked cursor movement; run the host as administrator.")
-            else:
-                mouse.position = position
+            move_mouse_to(position)
         elif action == "relative":
             move_mouse_relative(msg.get("dx", 0), msg.get("dy", 0))
         elif action in ("down", "up"):
@@ -2142,11 +2199,7 @@ def _handle_control_message(channel, raw, track=None, selected=None, audio=None,
                 left, top, right, bottom = selected["bounds"]
                 x, y = max(0.0, min(1.0, float(msg["x"]))), max(0.0, min(1.0, float(msg["y"])))
                 position = (left + round(x * max(0, right-left-1)), top + round(y * max(0, bottom-top-1)))
-                if os.name == "nt":
-                    if not ctypes.windll.user32.SetCursorPos(*position):
-                        raise RuntimeError("Windows blocked scrolling; restart the host as administrator.")
-                else:
-                    mouse.position = position
+                move_mouse_to(position)
             input_state.scroll_pixels(msg.get("dx", 0), msg.get("dy", 0), msg.get("linePixels", 16))
         elif action == "wheel" and input_state:
             # Older pages send signed notches. Keep them usable during upgrade.
@@ -2466,7 +2519,7 @@ async def create_session(request, params, remote_offer, requested_resolution,
     def release_if_idle():
         if managed and not sessions:
             managed.release_soon()
-        if not sessions and TABLET_RESTORE_FILE.exists():
+        if not sessions and tablet_state["on"]:
             asyncio.create_task(tablet_posture_off_soon())
 
     try:
@@ -2489,7 +2542,7 @@ async def create_session(request, params, remote_offer, requested_resolution,
             print("[display] Phone connected, but Capture display is", CAPTURE_DISPLAY,
                   "- set it to virtual-auto to match the phone's screen.")
         elif (not IS_MAC and TABLET_POSTURE and isinstance(screen, dict) and screen.get("touch") is True
-              and not TABLET_RESTORE_FILE.exists()):
+              and not tablet_state["on"]):
             await asyncio.to_thread(set_tablet_posture, True)
         if params.get("screen") is None:
             selected["resolutionNote"] = "This HTML client did not report its screen size. Close the old client/about:blank tab and open the updated HTML."

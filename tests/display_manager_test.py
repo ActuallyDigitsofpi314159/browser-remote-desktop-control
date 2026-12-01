@@ -90,6 +90,31 @@ class LeaseRules(unittest.TestCase):
         self.assertFalse(m.active)
         self.assertEqual(m.backend.calls[-1], ("restore", {"paths": 2, "modes": 4, "data": "normal-layout"}, True))
 
+    def test_away_mode_keeps_the_virtual_display_between_streams(self):
+        b = FakeBackend()
+        m = manager(b)
+        self.assertTrue(m.set_away(True)["away"])
+        self.assertEqual(b.kinds(), ["snapshot", "activate"])
+        self.assertIsNone(b.calls[-1][1])  # Away mode doesn't pick a size.
+        phone = {"width": 1206, "height": 2334, "fps": 60}
+        reply = m.acquire("dk-remote", pid=100, mode=phone)
+        self.assertTrue(reply["first"])  # The stream still sets its size.
+        self.assertEqual(b.calls[-1], ("set_mode", r"\\.\DISPLAY9", phone))
+        m.release("dk-remote")
+        self.assertTrue(m.active)
+        self.assertNotIn("restore", b.kinds())
+        m.tick()
+        self.assertNotIn("restore", b.kinds())
+        self.assertFalse(m.set_away(None)["away"])  # The hotkey switches it off.
+        self.assertFalse(m.active)
+        self.assertEqual(b.kinds()[-1], "restore")
+
+    def test_the_emergency_hotkey_also_ends_away_mode(self):
+        m = manager()
+        m.set_away(True)
+        m.restore("emergency hotkey", 300)
+        self.assertFalse(m.status()["away"])
+
     def test_a_turned_receiver_adds_its_new_size_while_streaming(self):
         m = manager()
         with self.assertRaises(RuntimeError):
@@ -204,6 +229,18 @@ class LeaseRules(unittest.TestCase):
 
 
 class Protocol(unittest.TestCase):
+    def test_away_and_tablet_requests(self):
+        m = manager()
+        token = "secret"
+        reply = dm.handle_request(m, {"token": token, "cmd": "away", "on": True}, token)
+        self.assertTrue(reply["away"])
+        reply = dm.handle_request(m, {"token": token, "cmd": "away"}, token)
+        self.assertFalse(reply["away"])
+        reply = dm.handle_request(m, {"token": token, "cmd": "tablet", "on": "yes"}, token)
+        self.assertFalse(reply["ok"])
+        reply = dm.handle_request(m, {"token": token, "cmd": "tablet", "on": True}, token)
+        self.assertEqual(reply, {"ok": True, "changed": False})  # Not Windows here.
+
     def test_requests_need_the_token_and_a_valid_name(self):
         m = manager()
         self.assertFalse(dm.handle_request(m, {"cmd": "status", "token": "wrong"}, "secret")["ok"])
@@ -272,8 +309,12 @@ class PhoneModes(unittest.TestCase):
         self.assertEqual(dm.receiver_scale({"touch": True, "dpr": 3}), 250)
         self.assertEqual(dm.receiver_scale({"touch": True, "dpr": 2}), 150)
         self.assertEqual(dm.receiver_scale({"touch": True, "dpr": 3, "scale": 210}), 200)
-        self.assertIsNone(dm.receiver_scale({"dpr": 2}), "desktops keep their scale")
-        self.assertIsNone(dm.receiver_scale({"touch": True, "dpr": 1}))
+        self.assertEqual(dm.receiver_scale({"dpr": 1}), 100, "a Chromebook gets its own 100%")
+        self.assertEqual(dm.receiver_scale({"dpr": 1.25}), 125)
+        self.assertEqual(dm.receiver_scale({"dpr": 2}), 200, "laptops get their own scale")
+        self.assertEqual(dm.receiver_scale({"dpr": 1, "scale": 150}), 150, "the receiver's setting wins")
+        self.assertEqual(dm.receiver_scale({"touch": True, "dpr": 1}), 100)
+        self.assertIsNone(dm.receiver_scale({"width": 1366}), "an old receiver says nothing")
         self.assertIsNone(dm.receiver_scale(None))
 
     def test_dpi_structures(self):

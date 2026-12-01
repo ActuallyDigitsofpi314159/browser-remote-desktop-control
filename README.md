@@ -49,7 +49,7 @@ The host window shows a **Connection blob**. Treat it like a password: it contai
    - Opened inside an HTML editor's preview or from a local file, it opens a new tab titled **Loading...** (allow pop-ups if asked).
 3. Open the menu with **⋮** at the top right (on touch screens, at the right edge). **Diagnostics** in the menu shows the connection path, latency, frame rate and bitrate.
 
-**Settings** on the connect page has sound, bandwidth (stable or adaptive), Windows text size for phones, a connection speed test, and **Show the ⋮ menu button**. With the button off, open the menu by holding **Alt** for half a second, or by touching the screen with four fingers.
+**Settings** on the connect page has sound, bandwidth (stable or adaptive), Windows text size, a connection speed test, and **Show the ⋮ menu button**. With the button off, open the menu by holding **Alt** for half a second, or by touching the screen with four fingers.
 
 ## Phones and tablets
 
@@ -58,8 +58,8 @@ On an iPhone, iPad or Android device, Windows behaves like a touchscreen. The st
 - **Touch:** tap to click, drag, long-press for right-click, and two-finger scroll and pinch where apps support them.
 - **Rotation:** turn the device and Windows turns with it (with **virtual-auto**). The first time a device turns to a new size, the virtual display learns that size and the stream reconnects once; after that it turns without reconnecting.
 - **Screen edges:** the stream stays inside the safe area, clear of the rounded corners, the camera cut-out and the home bar, so nothing is hidden and taps land where they look. Windows gets exactly that size, so nothing is squashed; the edges stay black.
-- **Text size:** Windows scaling on the streamed display is raised so text is readable (250% on a 3× iPhone, 150% on a 2× screen). For smaller text and more room, choose a size under **Settings → Windows text size** before connecting. Computers and Chromebooks keep the scale Windows already uses.
-- **Tablet posture:** while a phone or tablet streams, Windows is told it's a tablet, like a 2-in-1 with its keyboard folded away, so it uses its touch-friendly taskbar and spacing. It goes back a few seconds after the stream ends. Some desktop PCs ignore it. Turn it off with `DK_TABLET_POSTURE=0`.
+- **Text size:** Windows scaling on the streamed display is raised so text is readable (250% on a 3× iPhone, 150% on a 2× screen). For smaller text and more room, choose a size under **Settings → Windows text size** before connecting. Computers and Chromebooks get their own screen's scale (100% on an ordinary screen, 200% on a 2× laptop), so a phone's 250% doesn't carry over to them; the same setting changes it.
+- **Tablet posture:** while a phone or tablet streams, Windows is told it's a tablet, like a 2-in-1 with its keyboard folded away, so it uses its touch-friendly taskbar and spacing. It goes back a few seconds after the stream ends. Some desktop PCs ignore it. The setting needs administrator rights, so the display manager makes the change (install it with `install_display_manager.ps1`). Turn it off with `DK_TABLET_POSTURE=0`.
 - **Typing:** use the Windows touch keyboard. In Windows 11, set **Settings → Time & language → Typing → Touch keyboard → Show the touch keyboard** to **Always**.
 - **Opening it:** open the host's address (your tunnel address) and paste the blob once. Opened from the Home Screen icon (below), it then connects by itself every time.
 
@@ -100,6 +100,10 @@ This installs `display_manager.py` as two scheduled tasks: the manager at sign-i
 - The streaming layout is never saved, so a restart brings the normal layout back.
 - The sign-in screen is always on the physical monitors.
 - **Ctrl+Alt+Shift+F12** restores the monitors at any time and pauses switching for 5 minutes.
+
+**Away mode:** press **Ctrl+Alt+Shift+F11** before you leave. The monitors go dark and stay off, and the virtual display stays on between streams, so the monitors don't flash on and off each time someone connects or leaves (and nothing burns in on an OLED). DK Remote and Moonlight/Sunshine both stream it at their own resolution, and connecting is quicker because no switch is needed. Press **Ctrl+Alt+Shift+F11** again when you're back (or **F12**, or restart the PC). From a command line: `display_manager.py away on`, `away off`. Keep the PC from sleeping while you're away.
+
+With no monitor plugged in at all, the virtual display is the only one while someone streams, and nothing is shown in between.
 
 `display_manager.py test 10` tries a switch for 10 seconds, and `display_manager.py status` lists displays and leases. The log is `%ProgramData%\DKRemote\display\manager.log`. On first use from a phone, the manager adds the phone's size to `C:\VirtualDisplayDriver\vdd_settings.xml` and restarts the driver.
 
@@ -170,7 +174,7 @@ DK Remote keeps every stage short:
 - **Capture:** native display capture.
 - **Encoding:** hardware H.264 with no B-frames, using the encoders' lowest-latency settings (single-pass NVENC, AMF *speed*, QSV *veryfast*).
 - **Delivery:** small host queues and complete frames handed straight to WebRTC.
-- **Playback:** the browser shows each frame as soon as it is decoded (zero playout delay; Chrome and Edge honour it). Only on a relayed stream, where the route adds jitter, does the receiver allow up to 40 ms of smoothing (`DK_PLAYOUT_MAX_MS`).
+- **Playback:** the browser shows each frame as soon as it is decoded (zero playout delay; Chrome and Edge honour it). On the home network that is the whole story. Over the internet or a relay, where frames arrive in uneven bursts, or when the browser starts dropping frames, the receiver allows up to 40 ms of smoothing (`DK_PLAYOUT_MAX_MS`). Shown the moment they arrive, those bursts look like 20 FPS even when 60 arrive. Diagnostics → Playback says which is in use.
 - **On Windows:** the host opts out of background power throttling, runs above normal priority with 1 ms timers, and keeps the PC awake while it runs (`DK_KEEP_AWAKE=0` allows sleep).
 
 **Picture:** the default is 14 Mbps, with peaks of 20 Mbps. With room on your network, raise it before starting the host, for example `$env:DK_BITRATE='30M'; $env:DK_MAXRATE='40M'` in PowerShell or `DK_BITRATE=30M DK_MAXRATE=40M ./start_mac.command` on a Mac.
@@ -204,7 +208,7 @@ Set these as environment variables before starting the host (for example `$env:D
 | `DK_MAC_SCREEN_INDEX` | `0` | The Mac screen to stream |
 | `DK_MAC_AUDIO_DEVICE` | `BlackHole 2ch` | Mac audio input for system sound |
 | `DK_BIND_HOST` | `127.0.0.1` | `0.0.0.0` accepts LAN connections directly |
-| `DK_PLAYOUT_MAX_MS` | `40` | Jitter smoothing on relayed streams |
+| `DK_PLAYOUT_MAX_MS` | `40` | Jitter smoothing over the internet and relays |
 | `DK_KEEP_AWAKE` | `1` | `0` lets the PC sleep while the host runs |
 | `DK_TUNNEL_TOKEN` / `DK_TUNNEL_HOSTNAME` | | A named tunnel without `remote_tunnel.json` |
 | `DK_TUNNEL_PROTOCOL` | `auto` | `http2` if QUIC is blocked |
@@ -215,7 +219,7 @@ Set these as environment variables before starting the host (for example `$env:D
 - **"Connection link was rejected":** copy a fresh blob from the host window.
 - **"ICE failed":** the two networks can't link directly; set up a [relay](#when-the-receiver-says-ice-failed-turn-relays).
 - **Picture is scaled or has black bars:** match the display to the receiver, or use the virtual display. On a phone, use **virtual-auto** and open DK Remote from the Home Screen.
-- **Touch or input does nothing in one app:** apps running as administrator only accept input from a host that is also running as administrator.
+- **Touch or input does nothing in one app:** apps running as administrator only accept input from a host that is also running as administrator. Games that read raw input (Roblox, for example) get real mouse moves and scan-code key presses, the same as from a USB mouse and keyboard.
 - **Encoder failed:** update the graphics driver; `ffmpeg -hide_banner -encoders` should list `h264_nvenc`, `h264_amf`, `h264_mf`, `h264_qsv` or `h264_videotoolbox`.
 - **Monitors stay off after streaming:** press **Ctrl+Alt+Shift+F12**, or restart the PC.
 - **virtual-auto can't find the virtual display:** check that the driver is listed under Display adapters in Device Manager, and run `display_manager.py status`.
@@ -223,7 +227,7 @@ Set these as environment variables before starting the host (for example `$env:D
 - **Colours look washed out:** Windows HDR is on for the streamed display (the host window and the receiver say so). Turn it off in **Settings → System → Display → HDR**; the stream is 8-bit.
 - **A phone gets black bars and doesn't turn:** the host streams a physical monitor. Set **Capture display** to **virtual-auto** in the host window (the receiver shows a reminder).
 - **Choppy video:** look at Diagnostics for lost packets and dropped frames. Use a wired connection for the host if you can, or lower `DK_BITRATE`/`DK_MAXRATE`.
-- **No sound:** tap or click the stream once; browsers start audio only after a tap or click.
+- **No sound:** tap or click the stream once; browsers start audio only after a tap or click. The host captures Windows' default speaker and follows it when it changes (turning the monitors off removes their HDMI/DisplayPort speakers, and Windows picks another default); the host window says `Capturing host audio source: ...`. If that's a device you can't hear, choose your speakers in Windows' sound settings.
 
 ## Updating, files and tests
 

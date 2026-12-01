@@ -16,6 +16,10 @@ restart always comes back with the normal layout. A startup task disables the
 MTT device before anyone signs in, the manager restores the monitors when a
 lease holder dies, and Ctrl+Alt+Shift+F12 restores them at any time.
 
+Away mode (Ctrl+Alt+Shift+F11, or `display_manager.py away on|off`): the
+physical monitors stay off and MTT stays on between streams, so they don't
+flash on and off while you are away. Press it again when you are back.
+
 Commands:
     display_manager.py serve                 run the manager (logon task)
     display_manager.py acquire NAME [--pid PID | --process EXE]
@@ -23,6 +27,7 @@ Commands:
     display_manager.py release NAME
     display_manager.py status
     display_manager.py restore               physical monitors back on now
+    display_manager.py away [on|off]         keep the virtual display between streams
     display_manager.py boot                  startup recovery (SYSTEM task)
     display_manager.py test [SECONDS]        switch to MTT, wait, switch back
 
@@ -62,7 +67,8 @@ DEFAULT_CONFIG = {
     "disable_device_when_idle": True,
     # Turn MTT off again if it becomes active while nobody streams.
     "enforce_idle": True,
-    # Ctrl+Alt+Shift+F12 restores the physical monitors.
+    # Ctrl+Alt+Shift+F12 restores the physical monitors; Ctrl+Alt+Shift+F11
+    # turns away mode on and off.
     "hotkey": True,
     # Extra lowercase text that identifies a virtual monitor (for other drivers).
     "virtual_match": [],
@@ -70,6 +76,7 @@ DEFAULT_CONFIG = {
 # Lowercase text in the monitor path, monitor name, or adapter path of the
 # MTT (VirtualDrivers) virtual monitor. Its EDID manufacturer is "MTT".
 VIRTUAL_MARKERS = ("mtt1337", "mttvdd", "vdd by mtt", "virtual display driver")
+AWAY = "away"  # The lease that away mode holds. It never sets the mode.
 
 
 def log(*parts):
@@ -177,7 +184,9 @@ class DisplayManager:
                 raise RuntimeError(f"Display switching is paused for {remaining} s after the "
                                    "emergency restore hotkey.")
             self.prune()
-            first = not any(holder != name for holder in self.leases)
+            # Away mode only keeps the layout: the first real stream still
+            # sets the size.
+            first = not any(holder != name and holder != AWAY for holder in self.leases)
             lease = {"pid": pid, "process": process, "mode": mode,
                      "since": self.clock(), "boot": self.backend.boot_time()}
             pids = [int(pid)] if pid else self.backend.process_ids(process) if process else []
@@ -212,6 +221,19 @@ class DisplayManager:
             self.save()
             return {"ok": True, "first": first, "display": self.display,
                     "holders": sorted(self.leases)}
+
+    def set_away(self, on):
+        """Away mode: keep the virtual-only layout between streams."""
+        if on is None:
+            on = AWAY not in self.leases
+        if on:
+            if AWAY not in self.leases:
+                self.acquire(AWAY)
+                log("Away mode on: the physical monitors stay off until it is turned off.")
+        elif AWAY in self.leases:
+            self.release(AWAY)
+            log("Away mode off.")
+        return {"ok": True, "away": AWAY in self.leases, "active": self.active}
 
     def add_modes(self, name, mode):
         """A receiver turned to a size MTT doesn't list yet: add it to MTT's
@@ -254,6 +276,7 @@ class DisplayManager:
             return {"ok": True, "active": self.active, "display": self.display,
                     "holders": sorted(self.leases), "leases": self.leases,
                     "suspended": max(0, round(self.suspended_until - self.clock())),
+                    "away": AWAY in self.leases,
                     "displays": displays, "protocol": PROTOCOL}
 
     def _restore(self, reason, force=False):
@@ -427,6 +450,7 @@ PATH_ACTIVE = 0x1
 MODE_IDX_INVALID = 0xFFFFFFFF
 MODE_SOURCE = 1
 ERROR_INSUFFICIENT_BUFFER = 122
+ERROR_INVALID_PARAMETER = 87
 
 
 class DpiScaleGet(ctypes.Structure):
@@ -457,9 +481,11 @@ def receiver_scale(screen):
     """Windows scale (percent) for a receiver, or None to leave it alone.
 
     Phones and tablets get a scale close to their own, so Windows text is about
-    as big as text in the phone's apps: a 3x iPhone gets 250%. Desktops and
-    Chromebooks keep whatever scale Windows already uses. The receiver can ask
-    for a scale itself ("scale 200" in its terminal).
+    as big as text in the phone's apps: a 3x iPhone gets 250%. Laptops and
+    Chromebooks get their own screen's scale (100% on a 1x screen), so Windows
+    looks the size their own apps do. Windows remembers the virtual display's
+    last scale, so leaving it alone would keep a phone's 250% on a Chromebook.
+    The receiver can ask for a scale itself (Settings > Windows text size).
     """
     if not isinstance(screen, dict):
         return None
@@ -467,9 +493,11 @@ def receiver_scale(screen):
     if type(wanted) in (int, float) and 100 <= wanted <= 500:
         return min(DPI_STEPS, key=lambda step: abs(step - wanted))
     ratio = screen.get("dpr")
-    if screen.get("touch") is not True or type(ratio) not in (int, float) or not 1.5 <= ratio <= 6:
+    if type(ratio) not in (int, float) or not 0.5 <= ratio <= 6:
         return None
-    return min(DPI_STEPS, key=lambda step: abs(step - ratio * 80))
+    if screen.get("touch") is True and ratio >= 1.5:
+        return min(DPI_STEPS, key=lambda step: abs(step - ratio * 80))
+    return min(DPI_STEPS, key=lambda step: abs(step - max(100, ratio * 100)))
 
 
 # MTT reads its resolutions from vdd_settings.xml when the device starts.
@@ -591,12 +619,19 @@ class WindowsBackend:
                                                            ctypes.byref(modes_count))
             if code:
                 raise OSError(f"GetDisplayConfigBufferSizes failed ({code})")
+            if not paths_count.value:
+                # No display at all (monitors unplugged, MTT off). Windows
+                # answers ERROR_INVALID_PARAMETER for empty buffers.
+                return [], []
             paths = (PathInfo * max(1, paths_count.value))()
             modes = (ModeInfo * max(1, modes_count.value))()
             code = self.user32.QueryDisplayConfig(flags, ctypes.byref(paths_count), paths,
                                                   ctypes.byref(modes_count), modes, None)
             if code == ERROR_INSUFFICIENT_BUFFER:
                 continue
+            if code == ERROR_INVALID_PARAMETER and flags & QDC_ONLY_ACTIVE_PATHS:
+                # Seen with no active display; an empty layout is the answer.
+                return [], []
             if code:
                 raise OSError(f"QueryDisplayConfig failed ({code})")
             return ([PathInfo.from_buffer_copy(paths[i]) for i in range(paths_count.value)],
@@ -657,7 +692,12 @@ class WindowsBackend:
         active = [info for _path, info in self.targets(QDC_ONLY_ACTIVE_PATHS)[0]]
         virtual = [info for info in active if info["virtual"]]
         physical = [info for info in active if not info["virtual"]]
-        return bool(virtual) and not physical if streaming else bool(physical) and not virtual
+        if streaming:
+            return bool(virtual) and not physical
+        if not physical and not any(not info["virtual"] and info["available"]
+                                    for _path, info in self.targets()[0]):
+            return not virtual  # No monitor plugged in: nothing to turn back on.
+        return bool(physical) and not virtual
 
     def snapshot(self):
         paths, modes = self.query(QDC_ONLY_ACTIVE_PATHS)
@@ -689,15 +729,26 @@ class WindowsBackend:
         return device
 
     def set_device(self, enabled):
-        device = self.find_device()
+        # The PowerShell lookup takes a second or two, which every connection
+        # waited for. The device's ID doesn't change, so a recent answer is
+        # reused; pnputil on a device already in that state is harmless.
+        checked, device = self.device_cache
+        cached = bool(device and device.get("id") and time.monotonic() - checked < 3600)
+        if not cached:
+            device = self.find_device()
         if not device or not device["id"]:
             raise RuntimeError("The MTT Virtual Display Driver device was not found in Device Manager.")
-        if (device["status"] == "OK") == enabled:
+        if not cached and (device["status"] == "OK") == enabled:
             return False
         verb = "/enable-device" if enabled else "/disable-device"
         flags = 0x08000000
         result = subprocess.run(["pnputil.exe", verb, device["id"]], capture_output=True, text=True,
                                 timeout=60, creationflags=flags)
+        if result.returncode not in (0, 3010) and cached:
+            return self._set_device_fresh(enabled)
+        if result.returncode in (0, 3010):
+            device = dict(device, status="OK" if enabled else "Error")
+            self.device_cache = (self.device_cache[0] if cached else time.monotonic(), device)
         if result.returncode not in (0, 3010):
             command = "Enable-PnpDevice" if enabled else "Disable-PnpDevice"
             code, _out, err = self.powershell(
@@ -707,6 +758,10 @@ class WindowsBackend:
                                    f"(administrator rights are needed): {err or result.stdout}".strip())
         log(("Enabled" if enabled else "Disabled"), "the MTT virtual display device.")
         return True
+
+    def _set_device_fresh(self, enabled):
+        self.device_cache = (0, None)
+        return self.set_device(enabled)
 
     # -- switching ------------------------------------------------------------
     def virtual_paths(self):
@@ -1009,6 +1064,13 @@ def handle_request(manager, request, token):
             return manager.status()
         if command == "restore":
             return manager.restore("requested from the command line")
+        if command == "away":
+            on = request.get("on")
+            return manager.set_away(on if isinstance(on, bool) else None)
+        if command == "tablet":
+            if not isinstance(request.get("on"), bool):
+                return {"ok": False, "error": "on must be true or false."}
+            return {"ok": True, "changed": set_tablet_posture(request["on"])}
         if command == "ping":
             # No lock: answers at once even while a display switch is running.
             try:
@@ -1042,19 +1104,34 @@ class Server(socketserver.ThreadingTCPServer):
 
 
 def watch_hotkey(manager):
-    """Ctrl+Alt+Shift+F12 restores the physical monitors and pauses switching."""
+    """Ctrl+Alt+Shift+F12 restores the physical monitors and pauses switching.
+    Ctrl+Alt+Shift+F11 turns away mode on or off."""
     from ctypes import wintypes
     user32 = ctypes.windll.user32
-    if not user32.RegisterHotKey(None, 1, 0x0001 | 0x0002 | 0x0004 | 0x4000, 0x7B):
+    keys = 0x0001 | 0x0002 | 0x0004 | 0x4000  # Alt, Ctrl, Shift, no repeat
+    if user32.RegisterHotKey(None, 1, keys, 0x7B):
+        log("Emergency restore hotkey: Ctrl+Alt+Shift+F12.")
+    else:
         log("Emergency hotkey Ctrl+Alt+Shift+F12 is in use by another app.")
-        return
-    log("Emergency restore hotkey: Ctrl+Alt+Shift+F12.")
+    if user32.RegisterHotKey(None, 2, keys, 0x7A):
+        log("Away mode hotkey: Ctrl+Alt+Shift+F11.")
+    else:
+        log("Away mode hotkey Ctrl+Alt+Shift+F11 is in use by another app.")
+
+    def toggle_away():
+        try:
+            manager.set_away(None)
+        except Exception as exc:
+            log("Could not change away mode:", exc)
+
     message = wintypes.MSG()
     while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
-        if message.message == 0x0312:  # WM_HOTKEY
+        if message.message == 0x0312 and message.wParam == 1:  # WM_HOTKEY
             log("Emergency hotkey pressed.")
             threading.Thread(target=manager.restore, args=("emergency hotkey", SUSPEND_AFTER_HOTKEY),
                              daemon=True).start()
+        elif message.message == 0x0312 and message.wParam == 2:
+            threading.Thread(target=toggle_away, daemon=True).start()
 
 
 def serve():
@@ -1166,6 +1243,61 @@ def add_modes(name, width, height, fps=None, modes=None):
     return request("modes", name=name, mode=mode, timeout=60, start=False)
 
 
+def away(on=None):
+    """Away mode on (True), off (False) or switched (None)."""
+    return request("away", on=on, timeout=60)
+
+
+TABLET_KEY = r"SYSTEM\CurrentControlSet\Control\PriorityControl"
+
+
+def set_tablet_posture(on, restore_file=None):
+    """Windows' tablet posture, as when a 2-in-1's keyboard folds away (bigger,
+    touch-friendly taskbar and spacing). Phones get it while they stream.
+
+    Windows reads it from ConvertibleSlateMode (0 = tablet) in HKLM, so this
+    needs administrator rights: the manager does it for DK Remote. The old
+    value is kept in a file so a crash still restores it later. Returns True
+    if anything changed."""
+    if not IS_WINDOWS:
+        return False
+    import winreg
+    restore_file = Path(restore_file) if restore_file else STATE_DIR / "tablet_restore.json"
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, TABLET_KEY, 0,
+                        winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
+        if on:
+            if not restore_file.exists():
+                try:
+                    old = winreg.QueryValueEx(key, "ConvertibleSlateMode")[0]
+                except FileNotFoundError:
+                    old = None
+                restore_file.parent.mkdir(parents=True, exist_ok=True)
+                restore_file.write_text(json.dumps({"old": old}), encoding="utf-8")
+            winreg.SetValueEx(key, "ConvertibleSlateMode", 0, winreg.REG_DWORD, 0)
+        else:
+            if not restore_file.exists():
+                return False
+            old = json.loads(restore_file.read_text(encoding="utf-8")).get("old")
+            if old is None:
+                try:
+                    winreg.DeleteValue(key, "ConvertibleSlateMode")
+                except FileNotFoundError:
+                    pass
+            else:
+                winreg.SetValueEx(key, "ConvertibleSlateMode", 0, winreg.REG_DWORD, int(old))
+            restore_file.unlink()
+    result = ctypes.c_size_t()
+    ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "ConvertibleSlateModeChanged",
+                                             0x0002, 1000, ctypes.byref(result))
+    log("Windows tablet posture", "on for a touch receiver" if on else "off")
+    return True
+
+
+def tablet(on):
+    """Ask the (administrator) manager to change the tablet posture."""
+    return request("tablet", on=bool(on), timeout=10, start=False).get("changed", False)
+
+
 def set_scale(gdi_name, percent):
     """Windows scale for one display (needs the signed-in user's session)."""
     if not IS_WINDOWS:
@@ -1210,6 +1342,8 @@ def main(argv=None):
     commands.add_parser("status")
     commands.add_parser("restore")
     commands.add_parser("boot")
+    away_cmd = commands.add_parser("away")
+    away_cmd.add_argument("state", nargs="?", choices=("on", "off"))
     test = commands.add_parser("test")
     test.add_argument("seconds", nargs="?", type=float, default=10)
     take = commands.add_parser("acquire")
@@ -1248,6 +1382,10 @@ def main(argv=None):
             reply = release(args.name)
         elif args.command == "restore":
             reply = request("restore", start=True)
+        elif args.command == "away":
+            reply = away(None if args.state is None else args.state == "on")
+            print("Away mode is " + ("on: the monitors stay off between streams." if reply["away"]
+                                     else "off."))
         elif args.command == "test":
             reply = acquire("test", pid=os.getpid())
             print(f"Virtual display on ({reply['display']}). Switching back in {args.seconds:g} s...")
