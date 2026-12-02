@@ -323,6 +323,64 @@ class Turning(unittest.TestCase):
         asyncio.run(run())
 
 
+class EndToEndLatency(unittest.TestCase):
+    def test_frames_are_listed_with_the_rtp_timestamps_aiortc_sends(self):
+        class Source:
+            def __init__(self, packets):
+                self._queue = asyncio.Queue()
+                self.packets = packets
+
+            async def recv(self):
+                return self.packets.pop(0)
+
+        class Sender:  # aiortc keeps the last RTP timestamp it sent here
+            _RTCRtpSender__rtp_timestamp = 0
+
+        origin = 0xFFFFFF00  # (wraps past 2**32)
+        packets = []
+        for i in range(4):
+            packet = Packet(b"\x00\x00\x00\x01\x41\x9a")
+            packet.pts, packet.time_base = 1500 * i, rh.fractions.Fraction(1, 90000)
+            packets.append(packet)
+
+        async def run():
+            track = rh.LatestH264Track(Source(packets))
+            track.sender = Sender()
+            for _ in range(4):
+                packet = await track.recv()
+                # aiortc sends the frame: origin + pts
+                Sender._RTCRtpSender__rtp_timestamp = (origin + packet.pts) & 0xFFFFFFFF
+            return track
+
+        track = asyncio.run(run())
+        stamps = track.take_stamps()
+        # The origin is known from the second frame on.
+        self.assertEqual([s[0] for s in stamps], [(origin + 1500 * i) & 0xFFFFFFFF for i in (1, 2, 3)])
+        self.assertTrue(all(s[2] >= rh.HOST_PIPELINE_BASE_MS for s in stamps))
+        self.assertEqual(track.take_stamps(), [], "each frame is sent once")
+
+    def test_pongs_carry_the_host_clock_and_new_frames(self):
+        channel = Channel()
+
+        class Track:
+            def take_stamps(self):
+                return [[123, 1000.0, 6.0]]
+
+            def queued(self):
+                return 0
+
+            peak_queue = skipped = 0
+
+            def sent_rate(self):
+                return 60.0
+
+        rh.handle_control_message(channel, json.dumps({"type": "ping", "id": 7}), track=Track())
+        pong = next(m for m in channel.sent if m["type"] == "pong")
+        self.assertEqual(pong["id"], 7)
+        self.assertAlmostEqual(pong["ht"] / 1000, rh.time.time(), delta=5)
+        self.assertIn({"type": "frames", "f": [[123, 1000.0, 6.0]]}, channel.sent)
+
+
 class Relay(unittest.TestCase):
     def setUp(self):
         self.saved = rh.TURN_FILE

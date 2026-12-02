@@ -58,7 +58,7 @@ On an iPhone, iPad or Android device, Windows behaves like a touchscreen. The st
 - **Touch:** tap to click, drag, long-press for right-click, and two-finger scroll and pinch where apps support them.
 - **Rotation:** turn the device and Windows turns with it (with **virtual-auto**). The first time a device turns to a new size, the virtual display learns that size and the stream reconnects once; after that it turns without reconnecting.
 - **Screen edges:** the stream stays inside the safe area, clear of the rounded corners, the camera cut-out and the home bar, so nothing is hidden and taps land where they look. Windows gets exactly that size, so nothing is squashed; the edges stay black.
-- **Text size:** Windows scaling on the streamed display is raised so text is readable (250% on a 3× iPhone, 150% on a 2× screen). For smaller text and more room, choose a size under **Settings → Windows text size** before connecting. Computers and Chromebooks get their own screen's scale (100% on an ordinary screen, 200% on a 2× laptop), so a phone's 250% doesn't carry over to them; the same setting changes it.
+- **Text size:** Windows scaling on the streamed display is raised so text is readable (250% on a 3× iPhone, 150% on a 2× screen). For smaller text and more room, choose a size under **Settings → Windows text size** before connecting. Sizes under 100% (down to 25%) go below Windows' own smallest scale: Windows runs at a higher resolution (at 100%) and the picture is shrunk to fit, so 50% on a 1280×720 Chromebook gives Windows 2560×1440. The size is capped at 4096×2304, which encoders can take, so on bigger screens the smallest choices look the same (25% on 1280×720 comes out at about 31%). The PC does a little more work at these sizes. Computers and Chromebooks get their own screen's scale (100% on an ordinary screen, 200% on a 2× laptop), so a phone's 250% doesn't carry over to them; the same setting changes it.
 - **Tablet posture:** while a phone or tablet streams, Windows is told it's a tablet, like a 2-in-1 with its keyboard folded away, so it uses its touch-friendly taskbar and spacing. It goes back a few seconds after the stream ends. Some desktop PCs ignore it. The setting needs administrator rights, so the display manager makes the change (install it with `install_display_manager.ps1`). Turn it off with `DK_TABLET_POSTURE=0`.
 - **Typing:** use the Windows touch keyboard. In Windows 11, set **Settings → Time & language → Typing → Touch keyboard → Show the touch keyboard** to **Always**.
 - **Opening it:** open the host's address (your tunnel address) and paste the blob once. Opened from the Home Screen icon (below), it then connects by itself every time.
@@ -101,7 +101,7 @@ This installs `display_manager.py` as two scheduled tasks: the manager at sign-i
 - The sign-in screen is always on the physical monitors.
 - **Ctrl+Alt+Shift+F12** restores the monitors at any time and pauses switching for 5 minutes.
 
-**Away mode:** press **Ctrl+Alt+Shift+F11** before you leave. The monitors go dark and stay off, and the virtual display stays on between streams, so the monitors don't flash on and off each time someone connects or leaves (and nothing burns in on an OLED). DK Remote and Moonlight/Sunshine both stream it at their own resolution, and connecting is quicker because no switch is needed. Press **Ctrl+Alt+Shift+F11** again when you're back (or **F12**, or restart the PC). From a command line: `display_manager.py away on`, `away off`. Keep the PC from sleeping while you're away.
+**Away mode:** press **Ctrl+Alt+Shift+F11** before you leave. The monitors go dark and stay off, and the virtual display stays on between streams, so the monitors don't flash on and off each time someone connects or leaves (and nothing burns in on an OLED). DK Remote and Moonlight/Sunshine both stream it at their own resolution, and connecting is quicker because no switch is needed. Press **Ctrl+Alt+Shift+F11** again when you're back (or **F12**, or restart the PC). The PC beeps twice each time: falling tones for on, rising for off. The host window also has an **Away mode** button, and from a command line: `display_manager.py away on`, `away off`. Keep the PC from sleeping while you're away. (On some keyboards the F keys need the **Fn** key.)
 
 With no monitor plugged in at all, the virtual display is the only one while someone streams, and nothing is shown in between.
 
@@ -172,7 +172,7 @@ Both relays can be on at once. The host window's **TURN relay** line shows what 
 DK Remote keeps every stage short:
 
 - **Capture:** native display capture.
-- **Encoding:** hardware H.264 with no B-frames, using the encoders' lowest-latency settings (single-pass NVENC, AMF *speed*, QSV *veryfast*).
+- **Encoding:** hardware H.264 with no B-frames, using the encoders' lowest-latency settings (single-pass NVENC at the fastest preset, AMF *speed*, QSV *veryfast*).
 - **Delivery:** small host queues and complete frames handed straight to WebRTC.
 - **Playback:** the browser shows each frame as soon as it is decoded (zero playout delay; Chrome and Edge honour it). On the home network that is the whole story. Over the internet or a relay, where frames arrive in uneven bursts, or when the browser starts dropping frames, the receiver allows up to 40 ms of smoothing (`DK_PLAYOUT_MAX_MS`). Shown the moment they arrive, those bursts look like 20 FPS even when 60 arrive. Diagnostics → Playback says which is in use.
 - **On Windows:** the host opts out of background power throttling, runs above normal priority with 1 ms timers, and keeps the PC awake while it runs (`DK_KEEP_AWAKE=0` allows sleep).
@@ -189,7 +189,16 @@ DK Remote keeps every stage short:
 - **Network RTT** is the network alone; **Control channel RTT** includes the host app.
 - **Connection path** shows direct (`host`/`srflx`) or `relay`.
 - **Receive → display** is the browser's own timing.
-- Capture, encode and true input-to-screen latency can't be measured from the browser.
+- **End-to-end (capture → screen)** is the number to compare with other apps. The time from the host sending a frame to it being on the screen is measured: the receiver lines its clock up with the host's over the control channel, and the host lists each frame's RTP timestamp and send time. Capture and encode on the host are added as an estimate: about 5 ms, plus any extra delay measured for that frame. It needs Chrome or Edge (they say which frame is on screen). Other browsers show a sum of the parts, marked "added up".
+- Input-to-screen latency also includes the input's trip to the host (about half the RTT).
+
+**Pointer shapes:** the pointer over the picture follows Windows: a hand over links, a text cursor over text boxes, resize arrows on window edges, and hidden when a game or video hides it. An app's own custom pointer shows as the normal arrow.
+
+### DK Remote or Moonlight Web?
+[Moonlight Web](https://github.com/MrCreativ3001/moonlight-web-stream) streams Sunshine to a browser. It's a good project, but it doesn't fit how DK Remote is used here:
+- **It isn't a single page.** It's a server program on the PC (next to Sunshine) with a multi-file web app, WebAssembly and its own user logins. The browser has to load that app from the server. It can sit behind the Cloudflare tunnel, but it can't be one pasted HTML file that only talks to the tunnel and a relay.
+- **Latency is about the same.** Both capture the desktop on the GPU, encode with NVENC at ultra-low-latency settings, and play through the browser's WebRTC decoder. Moonlight Web adds a hop (Sunshine → its server → the browser), and DK Remote now uses Sunshine's fastest NVENC preset too. Compare them yourself: DK Remote's **Diagnostics → End-to-end** gives a real number in ms.
+- **What you'd lose:** the per-receiver virtual display, phone sizes and safe areas, tablet posture, away mode, text sizes and the Pi relay fallback. What it has that DK Remote doesn't: game controllers and keyboard lock.
 
 ## Settings
 
@@ -203,6 +212,7 @@ Set these as environment variables before starting the host (for example `$env:D
 | `DK_CAPTURE_DISPLAY` | saved choice | `primary`, `virtual`, `virtual-auto` or `manual` |
 | `DK_GOP` | `600` (10 s) | Frames between routine keyframes (encoders without intra-refresh) |
 | `DK_INTRA_REFRESH` | `1` | `0` turns off NVENC's gradual refresh and uses `DK_GOP` keyframes |
+| `DK_NVENC_PRESET` | `p1` | NVENC preset for fast playback (the default). `p1` is the fastest, the same as Sunshine; `p4` trades about 1-2 ms per frame for slightly cleaner text |
 | `DK_TABLET_POSTURE` | `1` | `0` leaves Windows out of tablet posture for touch receivers |
 | `DK_DISPLAY_ADAPTER_INDEX` / `DK_DISPLAY_OUTPUT_INDEX` | `0` / `0` | The display for `manual` |
 | `DK_MAC_SCREEN_INDEX` | `0` | The Mac screen to stream |
@@ -231,7 +241,7 @@ Set these as environment variables before starting the host (for example `$env:D
 
 ## Updating, files and tests
 
-**Updating:** run `git pull` in this folder, then restart the host. If you installed `install_display_manager.ps1`, run it again after updates that change `display_manager.py`.
+**Updating:** run `git pull` in this folder, then restart the host. When it starts, the host checks that the display manager runs the new `display_manager.py`, and restarts it with the new file if not. The first time, an older manager can't restart itself, so the host stops it and starts it again through its scheduled task, which keeps its administrator rights. While something is streaming it waits until the stream ends. `install_display_manager.ps1` also stops the old copy before starting the new one; you only need to run it again when the installer itself changes.
 
 **Private files** (ignored by git; keep them private):
 

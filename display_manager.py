@@ -37,6 +37,7 @@ Only the Python standard library is used, so any Python 3.8+ can run it.
 import argparse
 import base64
 import ctypes
+import hashlib
 import json
 import os
 import secrets
@@ -52,6 +53,20 @@ IS_WINDOWS = os.name == "nt"
 PORT = int(os.environ.get("DK_DISPLAY_PORT", "8766"))
 HOST = "127.0.0.1"
 PROTOCOL = 1
+TASK_NAME = "DK Remote Display Manager"  # (install_display_manager.ps1)
+
+
+def _code_fingerprint():
+    try:
+        return hashlib.sha1(Path(__file__).read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:12]
+    except OSError:
+        return ""
+
+
+# Which version of this file is running. After a `git pull` the file on disk
+# differs, and DK Remote asks the running manager to restart with it (the
+# manager kept running the old code until a restart, so new hotkeys did nothing).
+CODE = _code_fingerprint()
 TICK_SECONDS = 2.0
 SUSPEND_AFTER_HOTKEY = 300
 MAX_REQUEST = 8192
@@ -1077,7 +1092,14 @@ def handle_request(manager, request, token):
                 holders = sorted(list(manager.leases))
             except RuntimeError:
                 holders = []
-            return {"ok": True, "protocol": PROTOCOL, "active": manager.active, "holders": holders}
+            return {"ok": True, "protocol": PROTOCOL, "code": CODE, "active": manager.active,
+                    "holders": holders}
+        if command == "upgrade":
+            # Restart with the display_manager.py on disk if it changed.
+            if _code_fingerprint() in ("", CODE):
+                return {"ok": True, "restarting": False, "code": CODE}
+            threading.Thread(target=_restart_self, args=(manager,), daemon=True).start()
+            return {"ok": True, "restarting": True, "code": CODE}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
     return {"ok": False, "error": f"Unknown command {command!r}."}
@@ -1103,6 +1125,37 @@ class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = False
 
 
+_server = None
+
+
+def _restart_self(manager):
+    """Hand over to a fresh copy of the updated file, with the same rights."""
+    time.sleep(0.3)  # (the reply goes out first)
+    log("display_manager.py changed: restarting with the new version.")
+    with manager.lock:
+        manager.save()  # leases (and away mode) carry over
+        if _server is not None:
+            _server.server_close()  # frees the port for the new copy
+        executable = Path(sys.executable)
+        windowless = executable.with_name("pythonw.exe")
+        command = [str(windowless if windowless.exists() else executable), str(Path(__file__).resolve()), "serve"]
+        flags = (0x00000008 | 0x00000200 | 0x08000000) if IS_WINDOWS else 0
+        subprocess.Popen(command, cwd=str(Path(__file__).resolve().parent), creationflags=flags,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         close_fds=True, start_new_session=not IS_WINDOWS)
+        os._exit(0)
+
+
+def _beep(on):
+    """Away mode feedback while the screens are dark: falling tones = on, rising = off."""
+    try:
+        import winsound
+        for frequency in ((880, 587) if on else (587, 880)):
+            winsound.Beep(frequency, 140)
+    except Exception:
+        pass
+
+
 def watch_hotkey(manager):
     """Ctrl+Alt+Shift+F12 restores the physical monitors and pauses switching.
     Ctrl+Alt+Shift+F11 turns away mode on or off."""
@@ -1119,10 +1172,14 @@ def watch_hotkey(manager):
         log("Away mode hotkey Ctrl+Alt+Shift+F11 is in use by another app.")
 
     def toggle_away():
+        log("Away mode hotkey pressed.")
         try:
-            manager.set_away(None)
+            reply = manager.set_away(None)
+            _beep(reply.get("away"))
         except Exception as exc:
             log("Could not change away mode:", exc)
+            _beep(False)
+            _beep(False)
 
     message = wintypes.MSG()
     while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
@@ -1138,13 +1195,19 @@ def serve():
     config = load_config()
     manager = DisplayManager(WindowsBackend(config), config=config)
     token = read_token(create=True)
-    try:
-        server = Server((HOST, PORT), RequestHandler)
-    except OSError as exc:
-        log(f"Port {PORT} is busy; another display manager is probably running ({exc}).")
-        return 1
+    global _server
+    for attempt in range(20):  # (an older copy handing over may still hold the port briefly)
+        try:
+            server = Server((HOST, PORT), RequestHandler)
+            break
+        except OSError as exc:
+            if attempt == 19:
+                log(f"Port {PORT} is busy; another display manager is probably running ({exc}).")
+                return 1
+            time.sleep(0.5)
     server.manager, server.token = manager, token
-    log(f"Display manager listening on {HOST}:{PORT} (pid {os.getpid()}).")
+    _server = server
+    log(f"Display manager listening on {HOST}:{PORT} (pid {os.getpid()}, version {CODE}).")
     manager.recover()
 
     def ticker():
@@ -1201,6 +1264,70 @@ def start_manager():
                      close_fds=True, start_new_session=not IS_WINDOWS)
     log("Started the display manager in the background.")
     return True
+
+
+def _listener_pid():
+    """The process listening on the manager's port (Windows), from netstat."""
+    try:
+        output = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True,
+                                timeout=10, creationflags=0x08000000).stdout
+    except Exception:
+        return None
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[1] == f"{HOST}:{PORT}" and parts[3].upper() == "LISTENING":
+            try:
+                return int(parts[4])
+            except ValueError:
+                return None
+    return None
+
+
+def ensure_current(wait=12):
+    """Make sure the running manager is this version of display_manager.py.
+
+    Returns "current", "restarted", "busy" (streaming: it updates after the
+    streams end), "not running" or "failed"."""
+    try:
+        info = _send({"cmd": "ping"}, 3)
+    except (OSError, ValueError):
+        return "not running"
+    if info.get("code") == CODE:
+        return "current"
+    if any(holder != AWAY for holder in info.get("holders") or []):
+        return "busy"
+    try:
+        reply = _send({"cmd": "upgrade"}, 5)
+    except (OSError, ValueError):
+        reply = {}
+    if not reply.get("ok"):
+        # Too old to restart itself (from before this update): stop it, then
+        # start it again through its task (administrator rights, no prompt).
+        if not IS_WINDOWS:
+            return "failed"
+        pid = _listener_pid()
+        if not pid or pid == os.getpid():
+            return "failed"
+        log(f"Stopping the old display manager (pid {pid}) to start the updated one.")
+        subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=15,
+                       creationflags=0x08000000)
+        time.sleep(1)
+        started = subprocess.run(["schtasks", "/Run", "/TN", TASK_NAME], capture_output=True,
+                                 timeout=15, creationflags=0x08000000).returncode == 0
+        if not started:
+            global _last_spawn
+            _last_spawn = 0
+            start_manager()
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        try:
+            if _send({"cmd": "ping"}, 2).get("code") == CODE:
+                log("The display manager is now running the updated version.")
+                return "restarted"
+        except (OSError, ValueError):
+            pass
+    return "failed"
 
 
 def request(command, timeout=45, start=True, **fields):
@@ -1365,6 +1492,10 @@ def main(argv=None):
         return serve()
     if args.command == "boot":
         return boot_recover()
+    if IS_WINDOWS and args.command in ("status", "away", "test", "acquire", "restore"):
+        # (after a git pull: switch the running manager to the new file first)
+        if ensure_current() == "restarted":
+            print("Restarted the display manager with the updated display_manager.py.")
     try:
         if args.command == "acquire":
             width = args.width or int(os.environ.get("SUNSHINE_CLIENT_WIDTH", "0") or 0) or None

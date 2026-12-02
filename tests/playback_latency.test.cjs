@@ -42,9 +42,10 @@ function peerContext(onPeer, extra = {}) {
   const context = vm.createContext(Object.assign({performance,RTCPeerConnection:Peer,URL,Date,Array,
     ui:{invite:{value:'test'},network:{value:'stable'},host:{},secret:{}},
     decodeConnectionLink:()=>({host:'https://example.com',hostname:'example.com',proof:'test',link:'test'}),
-    controllerScreen:()=>({width:1280,height:720}),prepareAudio(){},cleanup(){},save(){},put(){},
+    controllerScreen:()=>({width:1280,height:720}),prepareAudio(){},cleanup(){},save(){},put(){},hostCursor(){},
     setTimeout:()=>1,clearTimeout(){},gameMouse:false,soundEnabled:true,pc:null,wantConnection:false,
-    connectAttempt:0,iceServers:null,turnAvailable:false,relaySmoothing:null}, extra));
+    connectAttempt:0,iceServers:null,turnAvailable:false,relaySmoothing:null,
+    clockSamples:[],hostClockOffset:null,shownFrames:new Map(),hostFrames:new Map(),e2eMeasuredAt:0}, extra));
   vm.runInContext(source('function connect(', 'function scheduleDisconnectedRecovery('), context);
   return context;
 }
@@ -131,6 +132,19 @@ test('phones ask for the area the stream is shown in, inside the safe area', () 
   assert.deepEqual(run(402, 874, null, [62, 0, 34, 0]), {width:1206, height:2334, touch:true, dpr:3, modes});
   assert.deepEqual(run(874, 402, null, [0, 62, 21, 62]), {width:2250, height:1142, touch:true, dpr:3, modes},
     'odd pixel counts are rounded down to even');
+  // Under 100% (Windows' smallest): a bigger Windows screen at 100%, shrunk to
+  // fit, capped at what encoders take (4096x2304, and 4096 either way).
+  const desktop = (width, height, scale) => {
+    const context = vm.createContext({Math, Number, parseFloat, touchDevice:false, windowsScale:scale, ui:{},
+      window:{devicePixelRatio:1, innerWidth:width, innerHeight:height, screen:{width, height}}});
+    vm.runInContext(source('function controllerScreen(', 'function updateReceiverPixels('), context);
+    return JSON.parse(JSON.stringify(context.controllerScreen()));
+  };
+  assert.deepEqual(desktop(1280, 720, 50), {width:2560, height:1440, dpr:1, scale:100, shrink:50});
+  assert.deepEqual(desktop(1280, 720, 25), {width:4096, height:2304, dpr:1, scale:100, shrink:31});
+  assert.deepEqual(desktop(1280, 720, 125), {width:1280, height:720, dpr:1, scale:125});
+  assert.deepEqual(run(874, 380, 50), {width:4096, height:1780, touch:true, dpr:3, scale:100, shrink:64,
+    modes:[[1884,4096],[4096,1884]]});
   const bare = vm.createContext({});
   vm.runInContext(source('function safeInsets(', 'function updateReceiverPixels('), bare);
   assert.deepEqual(JSON.parse(JSON.stringify(bare.safeInsets())), {top:0, right:0, bottom:0, left:0}, 'no probe, no insets');
@@ -188,4 +202,42 @@ test('a page opened from a web address connects in its own tab', () => {
   assert.equal(run('https:', false), false);
   assert.equal(run('https:', true), true, 'inside an editor preview');
   assert.equal(run('file:', false), true);
+});
+
+test('end-to-end latency: host frames are matched to shown frames on one clock', () => {
+  const context = vm.createContext({Math, Number, Array, Map, Object, metrics:{}, clockSamples:[], hostClockOffset:null,
+    shownFrames:new Map(), hostFrames:new Map(), e2eMeasuredAt:0, renderFps:60,
+    performance:{timeOrigin:1000000, now:() => 500}});
+  vm.runInContext(source('function ms(', 'function decodeConnectionLink('), context);
+  vm.runInContext(source('function hostClock(', 'function requestFrames('), context);
+  assert.match(context.endToEndText(NaN), /Waiting/);
+  // The host's clock runs 2000 ms ahead. A ping sent at 100, answered after 20 ms.
+  context.hostClock(1000000 + 100 + 10 + 2000, 100, 20);
+  context.hostClock(1000000 + 300 + 40 + 2000 + 30, 300, 80); // a slow one doesn't win
+  assert.equal(context.hostClockOffset, 2000);
+  // Frame 77 handed over at host time 1002400 (receiver 1000400), shown at 1000435:
+  // 35 ms to the screen plus 6 ms capture/encode. Either order of arrival works.
+  context.hostFrameStamps([[77, 1002400, 6]]);
+  context.frameShown(77, 1000435);
+  assert.equal(context.metrics.e2e, 41);
+  context.frameShown(78, 1000452);
+  context.hostFrameStamps([[78, 1002410, 6], ['bad'], [79, 1002420, null]]);
+  assert.ok(context.metrics.toScreen > 35 && context.metrics.toScreen < 42);
+  assert.match(context.endToEndText(30), /^\d+ ms \(host send → screen \d+ ms measured, \+ capture\/encode ≈ 6 ms\)$/);
+  // Without matched frames: added up from the parts.
+  context.e2eMeasuredAt = -10000; context.metrics = {local:20};
+  assert.equal(context.endToEndText(30), '≈ 40 ms (added up: network 15 ms + receive → screen 20 ms + capture/encode ≈ 5 ms)');
+});
+
+test("Windows' pointer shape is shown over the picture", () => {
+  const video = {style:{cursor:''}}, stage = {style:{cursor:''}};
+  const context = vm.createContext({ui:{video, stage}, hostMouseLocked:null, followWindowsMouse:false});
+  vm.runInContext(source('var HOST_CURSORS=', 'function syncHostMouse('), context);
+  context.hostCursor('pointer');
+  assert.equal(video.style.cursor, 'pointer');
+  assert.equal(stage.style.cursor, 'pointer');
+  context.hostCursor('url(evil)');
+  assert.equal(video.style.cursor, '', 'only known cursor names');
+  context.hostCursor('none');
+  assert.equal(video.style.cursor, 'none');
 });

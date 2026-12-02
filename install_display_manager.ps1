@@ -71,6 +71,17 @@ Register-ScheduledTask -TaskName $recoveryTask -Action $action -Trigger $trigger
     -Settings $bootSettings -Description 'Turns the MTT virtual display off at startup so the physical monitors show the sign-in screen.' -Force | Out-Null
 Write-Host "Registered task: $recoveryTask (at startup, as SYSTEM)"
 
+# Stop the display manager that's running now, so the new task starts the
+# updated display_manager.py. (Starting the task while the old one ran did
+# nothing, so new features like the away hotkey only arrived after a restart.)
+Stop-ScheduledTask -TaskName $managerTask -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -match 'display_manager\.py"?\s+serve' } |
+    ForEach-Object {
+        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+        Write-Host "Stopped the old display manager (pid $($_.ProcessId))."
+    }
+Start-Sleep -Seconds 1
 Start-ScheduledTask -TaskName $managerTask
 Start-Sleep -Seconds 3
 & $python $script status

@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -240,6 +241,31 @@ class Protocol(unittest.TestCase):
         self.assertFalse(reply["ok"])
         reply = dm.handle_request(m, {"token": token, "cmd": "tablet", "on": True}, token)
         self.assertEqual(reply, {"ok": True, "changed": False})  # Not Windows here.
+
+    def test_ping_reports_the_code_version_and_upgrade_only_restarts_when_changed(self):
+        m = manager()
+        token = "secret"
+        ping = dm.handle_request(m, {"token": token, "cmd": "ping"}, token)
+        self.assertEqual(ping["code"], dm.CODE)
+        self.assertEqual(len(dm.CODE), 12)
+        # The file on disk is the running one: nothing to do.
+        reply = dm.handle_request(m, {"token": token, "cmd": "upgrade"}, token)
+        self.assertEqual(reply, {"ok": True, "restarting": False, "code": dm.CODE})
+        # The file changed (a git pull): it hands over to a new copy.
+        started = []
+        old_fp, old_restart = dm._code_fingerprint, dm._restart_self
+        dm._code_fingerprint = lambda: "0123456789ab"
+        dm._restart_self = lambda manager: started.append(manager)
+        try:
+            reply = dm.handle_request(m, {"token": token, "cmd": "upgrade"}, token)
+            for _ in range(50):
+                if started:
+                    break
+                time.sleep(0.01)
+        finally:
+            dm._code_fingerprint, dm._restart_self = old_fp, old_restart
+        self.assertTrue(reply["restarting"])
+        self.assertEqual(started, [m])
 
     def test_requests_need_the_token_and_a_valid_name(self):
         m = manager()

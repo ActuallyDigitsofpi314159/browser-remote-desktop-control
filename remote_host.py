@@ -37,7 +37,7 @@ except ImportError:  # Older checkouts without the display manager.
 HOST = "127.0.0.1"
 BIND_HOST = os.environ.get("DK_BIND_HOST", HOST)
 PORT = 8765
-BUILD_VERSION = "2026.11.30.4"
+BUILD_VERSION = "2026.12.01.1"
 IS_MAC = sys.platform == "darwin"
 FPS = int(os.environ.get("DK_FPS", "60"))
 WIDTH = 1366
@@ -71,6 +71,12 @@ if RATE_MODE not in ("vbr", "cbr"):
 # Quarter-resolution multipass gives NVENC more information for bit allocation
 # within the small VBV. Single-pass remains available for measured bottlenecks.
 NVENC_MULTIPASS = os.environ.get("DK_NVENC_MULTIPASS", "qres").lower()
+# Fast playback (the default) encodes with NVENC's fastest preset, like Sunshine
+# (Moonlight's host) does: about 1-2 ms less per frame than p4, with a small
+# quality cost at the same bitrate. DK_NVENC_PRESET=p4 brings back the old one.
+NVENC_FAST_PRESET = os.environ.get("DK_NVENC_PRESET", "p1").lower()
+if NVENC_FAST_PRESET not in ("p1", "p2", "p3", "p4", "p5", "p6", "p7"):
+    raise ValueError("DK_NVENC_PRESET must be p1 to p7")
 if NVENC_MULTIPASS not in ("disabled", "qres"):
     raise ValueError("DK_NVENC_MULTIPASS must be 'disabled' or 'qres'")
 ENCODER_PREFERENCE = os.environ.get("DK_ENCODER", "auto").lower()
@@ -214,6 +220,9 @@ PLAYOUT_URI = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
 PLAYOUT_MAX_MS = max(0, min(40950, int(os.environ.get("DK_PLAYOUT_MAX_MS", "40")))) // 10 * 10
 HOST_QUEUE_MS = max(0, int(os.environ.get("DK_HOST_QUEUE_MS", "50")))
 HOST_QUEUE_FRAMES = max(2, math.ceil(FPS * HOST_QUEUE_MS / 1000))
+# Capture + encode time that can't be measured (ddagrab copy and NVENC at
+# 1080p60 are each a few ms); the extra per-frame delay on top is measured.
+HOST_PIPELINE_BASE_MS = 5.0
 # One FFmpeg video frame per PES packet, with its own timestamp. Avoid the
 # general H.264 parser's next-frame lookahead before handing packets to RTP.
 # The legacy path remains available for unusual FFmpeg/PyAV builds.
@@ -596,6 +605,10 @@ async def apply_receiver_scale(selected, screen, managed=None):
             or (managed is not None and not managed.first)):
         return None
     scale = display_manager.receiver_scale(screen)
+    shrink = screen.get("shrink") if isinstance(screen, dict) else None
+    if type(shrink) is int and 10 <= shrink < 100:
+        print(f"[display] Text size {shrink}%: Windows runs at {screen.get('width')}x{screen.get('height')} "
+              "(100%) and the receiver shrinks the picture to fit")
     if not scale:
         return None
     try:
@@ -1043,6 +1056,44 @@ class HostInputState:
             inject_event(Input(0, InputUnion(mi=MouseInput(0, 0, whole & 0xFFFFFFFF, flags, 0, 0))))
 
 
+class CursorInfo(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint32), ("flags", ctypes.c_uint32), ("hCursor", ctypes.c_void_p),
+                ("ptScreenPos", ctypes.c_int32 * 2)]
+
+
+# Windows' standard pointers (IDC_*) and the browser cursor that looks the same.
+CURSOR_NAMES = {32512: "default", 32513: "text", 32514: "wait", 32515: "crosshair", 32516: "default",
+                32642: "nwse-resize", 32643: "nesw-resize", 32644: "ew-resize", 32645: "ns-resize",
+                32646: "move", 32648: "not-allowed", 32649: "pointer", 32650: "progress", 32651: "help",
+                32671: "pointer", 32672: "pointer"}
+_cursor_handles = None
+
+
+def host_cursor_shape():
+    """The pointer Windows shows now, as a CSS cursor name: "pointer" over links,
+    "text" over text boxes, resize arrows on window edges... "none" when an app
+    hides it, "default" for an app's own drawn pointer."""
+    global _cursor_handles
+    if os.name != "nt":
+        return None
+    user32 = ctypes.windll.user32
+    if _cursor_handles is None:
+        user32.LoadCursorW.restype = ctypes.c_void_p
+        user32.LoadCursorW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        _cursor_handles = {}
+        for ident, name in CURSOR_NAMES.items():
+            handle = user32.LoadCursorW(None, ctypes.c_void_p(ident))  # shared system handles
+            if handle:
+                _cursor_handles[handle] = name
+    info = CursorInfo()
+    info.cbSize = ctypes.sizeof(info)
+    if not user32.GetCursorInfo(ctypes.byref(info)):
+        return None  # (the sign-in or UAC screen)
+    if not info.flags & 0x1:  # CURSOR_SHOWING
+        return "default" if info.flags & 0x2 else "none"  # (suppressed for touch input: keep an arrow)
+    return _cursor_handles.get(info.hCursor, "default")
+
+
 def host_mouse_state(selected=None):
     """Clipping indicates many games' mouse capture; raw-input-only games may not clip."""
     if os.name != "nt":
@@ -1059,7 +1110,12 @@ def host_mouse_state(selected=None):
     bounds = selected["bounds"] if selected else full
     on_stream = (clip.right > bounds[0] and clip.left < bounds[2] and
                  clip.bottom > bounds[1] and clip.top < bounds[3])
-    return {"locked": bool(confined and on_stream), "method": "Windows cursor clipping"}
+    state = {"locked": bool(confined and on_stream), "method": "Windows cursor clipping"}
+    try:
+        state["cursor"] = host_cursor_shape()
+    except Exception:
+        pass
+    return state
 
 
 def move_mouse_to(position):
@@ -1284,10 +1340,42 @@ class LatestH264Track(MediaStreamTrack):
         # While the display changes size the old capture may end before its
         # replacement starts. Wait for the new source instead of ending the track.
         self.holding = False
+        # End-to-end latency (Diagnostics): the RTP timestamp, host clock time and
+        # capture + encode estimate of recent frames, sent to the receiver with
+        # each pong. The receiver matches them to the frames it shows.
+        self.sender = None
+        self.rtp_origin = None
+        self.stamps = deque(maxlen=90)
+        self.stamps_sent = 0.0
+        self.delay_floor = [None, None]  # lowest arrival delay, this and last half-minute
+        self.delay_window = 0.0
+
+    def host_delay_ms(self, raw_pts_seconds):
+        """Capture + encode estimate for one frame: a fixed base (ddagrab copy and
+        NVENC, about 5 ms) plus how much later it arrived than the fastest recent
+        frame. FFmpeg's timestamps are capture times on a shifted clock, so only
+        the extra part can be measured."""
+        delay = time.perf_counter() - raw_pts_seconds
+        now = time.monotonic()
+        if now - self.delay_window > 30:
+            self.delay_floor = [None, self.delay_floor[0]]
+            self.delay_window = now
+        if self.delay_floor[0] is None or delay < self.delay_floor[0]:
+            self.delay_floor[0] = delay
+        floor = min(value for value in self.delay_floor if value is not None)
+        return HOST_PIPELINE_BASE_MS + min(250.0, max(0.0, (delay - floor) * 1000))
+
+    def take_stamps(self):
+        """Frames handed to WebRTC since the last call: [[rtp, host ms, capture+encode ms]]."""
+        fresh = [item for item in self.stamps if item[1] > self.stamps_sent]
+        if fresh:
+            self.stamps_sent = fresh[-1][1]
+        return fresh
 
     def replace_source(self, source, first_packet):
         # A new NVENC process begins with SPS/PPS/IDR. Switch at that IDR,
         # keeping the same RTP sender and its strictly increasing clock.
+        self.delay_floor = [None, None]  # (a new FFmpeg has a new clock)
         self.skipped += self.queued()
         self.source = source
         self.pending.clear()
@@ -1362,7 +1450,19 @@ class LatestH264Track(MediaStreamTrack):
         packet = self.pending.popleft() if self.pending else await self.source_packet()
         mark_h264_keyframe(packet)
         now = time.monotonic()
+        # aiortc adds a random origin to our 90 kHz timestamps. By now it has sent
+        # every packet of the previous frame, so its last RTP timestamp minus that
+        # frame's pts is the origin.
+        if self.sender is not None and self.last_pts is not None:
+            last_rtp = getattr(self.sender, "_RTCRtpSender__rtp_timestamp", None)
+            if isinstance(last_rtp, int) and last_rtp:
+                self.rtp_origin = (last_rtp - self.last_pts) & 0xFFFFFFFF
+        host_ms = None
         if hasattr(packet, "pts") and packet.pts is not None and packet.time_base is not None:
+            try:
+                host_ms = self.host_delay_ms(float(packet.pts * packet.time_base))
+            except Exception:
+                host_ms = None
             pts = round(packet.pts * packet.time_base * 90000)
             if self.rebase:
                 gap = max(1, round((now - self.last_send_time) * 90000)) if self.last_send_time else 1500
@@ -1374,6 +1474,9 @@ class LatestH264Track(MediaStreamTrack):
             packet.pts = packet.dts = pts
             packet.time_base = fractions.Fraction(1, 90000)
             self.last_pts = pts
+            if self.rtp_origin is not None:
+                self.stamps.append([(self.rtp_origin + pts) & 0xFFFFFFFF, round(time.time() * 1000, 1),
+                                    round(host_ms, 1) if host_ms is not None else None])
         self.last_send_time = now
         self.sent_times.append(now)
         return packet
@@ -1709,8 +1812,8 @@ def build_ffmpeg(selected, quality="sharp", bitrate_cap=None, fast=False):
         command += ["-g", str(GOP)]
     if encoder == "nvenc":
         # Fast playback skips the quarter-resolution first pass (about 1 ms per
-        # frame) in favour of encode latency.
-        command += ["-preset", "p4", "-tune", "ull", "-rc", EFFECTIVE_RATE_MODE,
+        # frame) and uses the fastest preset, in favour of encode latency.
+        command += ["-preset", NVENC_FAST_PRESET if fast else "p4", "-tune", "ull", "-rc", EFFECTIVE_RATE_MODE,
                     "-rc-lookahead", "0", "-delay", "0", "-zerolatency", "1",
                     "-forced-idr", "1", "-multipass", nvenc_multipass(fast)]
         if EFFECTIVE_RATE_MODE == "vbr":
@@ -2133,7 +2236,11 @@ def _handle_control_message(channel, raw, track=None, selected=None, audio=None,
     if kind == "ping":
         video = video_settings(quality, pipeline.rate.cap if pipeline else None)
         if channel.readyState == "open":
-            channel.send(json.dumps({"type": "pong", "id": msg.get("id")}))
+            # ht: this PC's clock, so the receiver can line its clock up with it.
+            channel.send(json.dumps({"type": "pong", "id": msg.get("id"), "ht": round(time.time() * 1000, 1)}))
+            stamps = track.take_stamps() if track else []
+            if stamps:
+                channel.send(json.dumps({"type": "frames", "f": stamps}, separators=(",", ":")))
             channel.send(json.dumps({"type": "host_info", "captureMode": CAPTURE_LABEL,
                                      "hostPlatform": "macOS" if IS_MAC else "Windows",
                                      "hostBuild": BUILD_VERSION,
@@ -2564,6 +2671,7 @@ async def create_session(request, params, remote_offer, requested_resolution,
         pipeline = await CapturePipeline.open(selected, quality, stream_mode, fast)
         live_track = pipeline.track
         sender = pc.addTrack(live_track)
+        live_track.sender = sender  # (end-to-end latency: its RTP timestamps)
         force_h264(pc, sender)
         playout = install_low_delay_sender(sender, 0)
         print("[latency] Playout hint 0 ms (relayed paths may ask for 0-%d ms)" % PLAYOUT_MAX_MS)
@@ -2800,7 +2908,7 @@ async def create_session(request, params, remote_offer, requested_resolution,
                     if channel.readyState == "open":
                         channel.send(json.dumps({"type": "mouse_state", **state}))
                 last = state
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(0.05)  # (pointer shape changes show within a frame or three)
 
     sessions[session_id]["mouse_watcher"] = asyncio.create_task(watch_mouse())
 
@@ -3000,6 +3108,46 @@ def desktop_gui():
         display_picker = ttk.Combobox(options, textvariable=display_choice,
                                       values=DISPLAY_CHOICES, state="readonly", width=15)
         display_picker.grid(row=2, column=1, sticky="w")
+        # Away mode: the same as Ctrl+Alt+Shift+F11 (monitors stay off between streams).
+        away_text = tk.StringVar(value="Away mode: checking…")
+
+        def toggle_away_mode():
+            away_text.set("Away mode: switching…")
+
+            def work():
+                try:
+                    events.put(("away", bool(display_manager.away(None).get("away"))))
+                except Exception as exc:
+                    events.put(("away_error", str(exc)))
+            threading.Thread(target=work, name="away mode", daemon=True).start()
+
+        def check_manager():
+            # After a git pull the display manager may still run the old code
+            # (new hotkeys did nothing): restart it with the new file first.
+            try:
+                result = display_manager.ensure_current()
+                if result == "restarted":
+                    print("[display] Restarted the display manager with the updated display_manager.py.")
+                elif result == "busy":
+                    print("[display] The display manager is out of date; it updates when the current streams end.")
+                elif result == "failed":
+                    print("[display] Could not restart the display manager with the updated file. "
+                          "Run install_display_manager.ps1 as administrator, or restart the PC.")
+                events.put(("away", bool(display_manager.request("status", timeout=10, start=True).get("away"))))
+            except Exception as exc:
+                events.put(("away_error", str(exc)))
+            while not closing:  # (keeps the button right after the hotkey is used)
+                time.sleep(10)
+                try:
+                    holders = display_manager.request("ping", timeout=3, start=False).get("holders") or []
+                    events.put(("away", display_manager.AWAY in holders))
+                except Exception:
+                    pass
+
+        if display_manager is not None:
+            ttk.Button(options, textvariable=away_text, command=toggle_away_mode).grid(
+                row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
+            threading.Thread(target=check_manager, name="display manager check", daemon=True).start()
 
     ttk.Label(root, text="Connection blob — copy this one value", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(9, 2))
     address = ttk.Entry(root, textvariable=url, state="readonly")
@@ -3273,6 +3421,12 @@ def desktop_gui():
                 tunnel.terminate()
             elif kind == "error" and running:
                 status.set(value)
+            elif kind == "away" and not IS_MAC:
+                away_text.set("Away mode is ON: monitors stay off. Click to turn off" if value else
+                              "Away mode is off. Click to keep the monitors off")
+            elif kind == "away_error" and not IS_MAC:
+                away_text.set("Away mode: unavailable (" + value[:60] + ")")
+                print("[display] Away mode:", value)
             elif kind == "stopped":
                 running = False
                 start_button.configure(state="normal", text="Start host")
