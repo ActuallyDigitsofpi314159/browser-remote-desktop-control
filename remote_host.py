@@ -37,9 +37,12 @@ except ImportError:  # Older checkouts without the display manager.
 HOST = "127.0.0.1"
 BIND_HOST = os.environ.get("DK_BIND_HOST", HOST)
 PORT = 8765
-BUILD_VERSION = "2026.12.01.1"
+BUILD_VERSION = "2026.12.02.1"
 IS_MAC = sys.platform == "darwin"
 FPS = int(os.environ.get("DK_FPS", "60"))
+# [2026.12.02] Frame rates a receiver may ask for (a slow Chromebook can't
+# decode 60 a second; sending fewer frames keeps it smooth instead of stuttering).
+RECEIVER_FPS = (15, 20, 30, 45, 60)
 WIDTH = 1366
 HEIGHT = 768
 # Capture the physical primary display by default. Virtual mode identifies the
@@ -1762,7 +1765,21 @@ def bitrate_bits(value):
     return math.ceil(bits)
 
 
-def video_settings(quality, bitrate_cap=None):
+def stream_fps(selected=None):
+    """This stream's frame rate: the receiver's choice, never above DK_FPS."""
+    wanted = selected.get("fps") if isinstance(selected, dict) else None
+    return min(FPS, wanted) if isinstance(wanted, int) and wanted > 0 else FPS
+
+
+def receiver_fps(value):
+    """A frame rate from the receiver, or None when it didn't ask (or asked oddly)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = int(value)
+    return min(FPS, value) if value in RECEIVER_FPS else None
+
+
+def video_settings(quality, bitrate_cap=None, fps=None):
     video = ({"bitrate": "8M", "maxrate": "12M", "cq": 20} if quality == "balanced" else
              {"bitrate": BITRATE, "maxrate": MAXRATE, "cq": CQ})
     if bitrate_cap is not None:
@@ -1770,25 +1787,26 @@ def video_settings(quality, bitrate_cap=None):
         video["maxrate"] = str(peak)
         video["bitrate"] = str(min(bitrate_bits(video["bitrate"]), round(peak * .8)))
     ceiling = video["maxrate"] if EFFECTIVE_RATE_MODE == "vbr" else video["bitrate"]
-    video["buffer"] = VBV_BUFFER or str(math.ceil(4 * bitrate_bits(ceiling) / FPS))
+    video["buffer"] = VBV_BUFFER or str(math.ceil(4 * bitrate_bits(ceiling) / (fps or FPS)))
     return video
 
 
 def build_ffmpeg(selected, quality="sharp", bitrate_cap=None, fast=False):
     exe = FFMPEG_EXE or ffmpeg_path()
-    video = video_settings(quality, bitrate_cap)
+    fps = stream_fps(selected)
+    video = video_settings(quality, bitrate_cap, fps)
     encoder = selected.get("encoder", ENCODER_CANDIDATES[0] if ENCODER_CANDIDATES else "nvenc")
     command = [exe, "-hide_banner", "-loglevel", "warning",
             "-fflags", "nobuffer", "-flags", "low_delay"]
     if IS_MAC:
-        command += ["-f", "avfoundation", "-framerate", str(FPS),
+        command += ["-f", "avfoundation", "-framerate", str(fps),
                     "-capture_cursor", "0", "-i", f'Capture screen {selected["output"]}:none']
     elif selected["adapter"]:
         command += ["-init_hw_device", f'd3d11va=cap:{selected["adapter"]}',
                     "-filter_hw_device", "cap"]
     if not IS_MAC:
         command += ["-f", "lavfi", "-i",
-                    f'ddagrab=output_idx={selected["output"]}:framerate={FPS}:draw_mouse=0']
+                    f'ddagrab=output_idx={selected["output"]}:framerate={fps}:draw_mouse=0']
         if CAPTURE_MODE == "scale":
             # Software pixel-format conversion preserves the exact dimensions.
             command += ["-filter_threads", "1", "-vf", "hwdownload,format=bgra,format=nv12"]
@@ -1807,9 +1825,10 @@ def build_ffmpeg(selected, quality="sharp", bitrate_cap=None, fast=False):
     if encoder == "nvenc" and NVENC_INTRA_REFRESH:
         # No routine keyframes: a column of fresh blocks sweeps the picture
         # once a second. -g is the sweep length here.
-        command += ["-g", str(max(1, FPS)), "-intra-refresh", "1"]
+        command += ["-g", str(max(1, fps)), "-intra-refresh", "1"]
     else:
-        command += ["-g", str(GOP)]
+        # (the same keyframe spacing in seconds at a lower frame rate)
+        command += ["-g", str(max(1, round(GOP * fps / FPS)))]
     if encoder == "nvenc":
         # Fast playback skips the quarter-resolution first pass (about 1 ms per
         # frame) and uses the fastest preset, in favour of encode latency.
@@ -2022,6 +2041,25 @@ class CapturePipeline:
         await old.close()
         self.retired.remove(old)
 
+    async def set_fps(self, fps):
+        """[2026.12.02] The receiver asked for another frame rate: swap in a new
+        capture at it (at its first keyframe, like a bitrate change)."""
+        if fps == stream_fps(self.selected):
+            return False
+        before = self.selected.get("fps")
+        self.selected["fps"] = fps
+        try:
+            async with self.swap:
+                await self.replace(self.rate.cap)
+        except BaseException:
+            if before is None:
+                self.selected.pop("fps", None)
+            else:
+                self.selected["fps"] = before
+            raise
+        self.restarts += 1
+        return True
+
     @classmethod
     async def open(cls, selected, quality, stream_mode="stable", fast=False):
         rate = VideoRateController(quality)
@@ -2220,6 +2258,21 @@ def _handle_control_message(channel, raw, track=None, selected=None, audio=None,
         if resize and isinstance(msg.get("screen"), dict):
             resize(msg["screen"])
         return
+    if kind == "fps":
+        # [2026.12.02] The receiver can't keep up (or the user picked a rate).
+        fps = receiver_fps(msg.get("fps"))
+        if fps is not None and pipeline is not None and selected is not None:
+            async def change():
+                try:
+                    if await pipeline.set_fps(fps):
+                        print(f"[video] Frame rate {fps} FPS for this receiver"
+                              + (" (it couldn't keep up)" if msg.get("auto") else ""))
+                except Exception as exc:
+                    print("[video] Could not change the frame rate; keeping it:", exc)
+                if channel.readyState == "open":
+                    channel.send(json.dumps({"type": "fps", "fps": stream_fps(selected)}))
+            asyncio.create_task(change())
+        return
     if kind == "smoothing":
         # The receiver asks for jitter smoothing only on relayed (TURN) paths.
         if playout is not None:
@@ -2234,7 +2287,7 @@ def _handle_control_message(channel, raw, track=None, selected=None, audio=None,
                 channel, input_state, msg.get("key", "Escape")))
         return
     if kind == "ping":
-        video = video_settings(quality, pipeline.rate.cap if pipeline else None)
+        video = video_settings(quality, pipeline.rate.cap if pipeline else None, stream_fps(selected))
         if channel.readyState == "open":
             # ht: this PC's clock, so the receiver can line its clock up with it.
             channel.send(json.dumps({"type": "pong", "id": msg.get("id"), "ht": round(time.time() * 1000, 1)}))
@@ -2244,7 +2297,7 @@ def _handle_control_message(channel, raw, track=None, selected=None, audio=None,
             channel.send(json.dumps({"type": "host_info", "captureMode": CAPTURE_LABEL,
                                      "hostPlatform": "macOS" if IS_MAC else "Windows",
                                      "hostBuild": BUILD_VERSION,
-                                     "fps": FPS, "targetWidth": selected.get("width", WIDTH) if selected else WIDTH,
+                                     "fps": stream_fps(selected), "targetWidth": selected.get("width", WIDTH) if selected else WIDTH,
                                      "targetHeight": selected.get("height", HEIGHT) if selected else HEIGHT,
                                      "resolutionNote": selected.get("resolutionNote", "") if selected else "",
                                      "phoneNote": selected.get("phoneNote", "") if selected else "",
@@ -2640,6 +2693,10 @@ async def create_session(request, params, remote_offer, requested_resolution,
                                                     receiver_modes(params.get("screen")))
             await apply_receiver_scale(selected, params.get("screen"), managed)
         await check_display_colors(selected)
+        fps = receiver_fps(params.get("fps"))
+        if fps is not None and fps != FPS:
+            selected["fps"] = fps
+            print(f"[video] The receiver asked for {fps} FPS")
         screen = params.get("screen")
         if (not IS_MAC and isinstance(screen, dict) and screen.get("touch") is True and
                 CAPTURE_DISPLAY not in ("virtual", MANAGED_DISPLAY)):
@@ -2722,11 +2779,11 @@ async def create_session(request, params, remote_offer, requested_resolution,
         @channel.on("open")
         def on_open():
             if channel.label == "control":
-                video = video_settings(quality, pipeline.rate.cap)
+                video = video_settings(quality, pipeline.rate.cap, stream_fps(selected))
                 channel.send(json.dumps({"type": "host_info", "captureMode": CAPTURE_LABEL,
                                          "hostPlatform": "macOS" if IS_MAC else "Windows",
                                          "hostBuild": BUILD_VERSION,
-                                         "fps": FPS, "targetWidth": selected["width"], "targetHeight": selected["height"],
+                                         "fps": stream_fps(selected), "targetWidth": selected["width"], "targetHeight": selected["height"],
                                          "resolutionNote": selected.get("resolutionNote", ""),
                                          "phoneNote": selected.get("phoneNote", ""),
                                          "colorNote": selected.get("colorNote", ""),
@@ -2847,7 +2904,7 @@ async def create_session(request, params, remote_offer, requested_resolution,
                     if (current["width"], current["height"]) == target:
                         break
                     await asyncio.sleep(0.1)
-                kept = {key: selected[key] for key in ("encoder", "scale", "colorNote") if key in selected}
+                kept = {key: selected[key] for key in ("encoder", "scale", "colorNote", "fps") if key in selected}
                 selected.clear()
                 selected.update(current, **kept)
                 selected["requestedWidth"], selected["requestedHeight"] = requested

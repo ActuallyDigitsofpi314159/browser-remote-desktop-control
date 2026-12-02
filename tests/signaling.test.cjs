@@ -10,7 +10,7 @@ function signaling(fetch, mode = 'stable') {
   const context = vm.createContext({
     fetch, URL, AbortController, performance, setTimeout, clearTimeout,
     ui: {network: {value: mode}, clientToken: {value: 'test-client'}},
-    CLIENT_BUILD: 'test-build', signalingMs: null, signalingAbort: null,
+    CLIENT_BUILD: 'test-build', signalingMs: null, signalingAbort: null, streamFps: 30,
   });
   vm.runInContext(source, context);
   return {context, offer: () => context.postOffer('https://example.com', 'test-proof',
@@ -27,6 +27,7 @@ test('offers preserve default stream settings and authentication', async () => {
     assert.equal(body.networkMode, 'auto');
     assert.deepEqual(body.screen, {width:1280, height:720});
     assert.equal(body.playback, 'fast');
+    assert.equal(body.fps, 30, 'the frame rate this device wants');
     return Response.json({sdp:'answer-sdp',type:'answer'});
   });
   assert.equal((await client.offer()).sdp, 'answer-sdp');

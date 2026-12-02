@@ -45,7 +45,8 @@ function peerContext(onPeer, extra = {}) {
     controllerScreen:()=>({width:1280,height:720}),prepareAudio(){},cleanup(){},save(){},put(){},hostCursor(){},
     setTimeout:()=>1,clearTimeout(){},gameMouse:false,soundEnabled:true,pc:null,wantConnection:false,
     connectAttempt:0,iceServers:null,turnAvailable:false,relaySmoothing:null,
-    clockSamples:[],hostClockOffset:null,shownFrames:new Map(),hostFrames:new Map(),e2eMeasuredAt:0}, extra));
+    clockSamples:[],hostClockOffset:null,shownFrames:new Map(),hostFrames:new Map(),e2eMeasuredAt:0,
+    startFps:()=>60,streamFps:60,fpsBehind:0,fpsHealthy:0,fpsGraceUntil:0,fpsProbe:null,fpsProbeFailed:false}, extra));
   vm.runInContext(source('function connect(', 'function scheduleDisconnectedRecovery('), context);
   return context;
 }
@@ -240,4 +241,56 @@ test("Windows' pointer shape is shown over the picture", () => {
   assert.equal(video.style.cursor, '', 'only known cursor names');
   context.hostCursor('none');
   assert.equal(video.style.cursor, 'none');
+});
+
+test('a slow device asks for fewer frames, and tries more again only when it has room', () => {
+  const sent = [], notices = [], store = {};
+  let clock = 1000000;
+  const context = vm.createContext({Math, Number, String, parseInt, Date:{now:() => clock},
+    FPS_STEPS:[60,45,30,20,15], fpsChoice:null, streamFps:60, fpsBehind:0, fpsHealthy:0, fpsGraceUntil:0,
+    fpsProbe:null, fpsProbeFailed:false, hostInfo:{hostBuild:'2026.12.02.1', fps:60}, metrics:{}, renderFps:null,
+    document:{hidden:false}, navigator:{hardwareConcurrency:2},
+    localStorage:{getItem:k => store[k] ?? null, setItem:(k, v) => { store[k] = v; }},
+    sendControl:m => sent.push(m), logLine(){}, notifyInput:m => notices.push(m)});
+  vm.runInContext(source('function startFps(', 'function smooth('), context);
+  assert.equal(context.startFps(), 30, '2-core devices start at 30');
+  const tick = (got, done, shown, decode) => {
+    Object.assign(context.metrics, {receivedFps:got, decodedFps:done, decode});
+    context.renderFps = shown; clock += 1000; context.checkFrameRate();
+  };
+  // The Chromebook from the report: 60 arrive, 9 decoded, 1.3 shown.
+  for (let i = 0; i < 3; i++) tick(51, 9, 1.3, 75);
+  assert.equal(sent.length, 0, 'not on a short blip');
+  tick(51, 9, 1.3, 75);
+  assert.equal(JSON.stringify(sent.pop()), JSON.stringify({type:'fps', fps:30, auto:true}));
+  assert.equal(store.dkAutoFps, '30', 'remembered for next time');
+  assert.match(notices.pop(), /couldn't keep up with 60 FPS/);
+  // Right after a change there's a grace period.
+  for (let i = 0; i < 5; i++) tick(30, 10, 10, 60);
+  assert.equal(sent.length, 0);
+  for (let i = 0; i < 4; i++) tick(30, 10, 10, 60);
+  assert.equal(sent.pop().fps, 20);
+  // A still screen (few frames) says nothing either way.
+  clock += 10000;
+  for (let i = 0; i < 10; i++) tick(3, 1, 1, 60);
+  assert.equal(sent.length, 0);
+  // Two minutes of easy decoding at 20: try 30 again.
+  for (let i = 0; i < 119; i++) tick(20, 20, 20, 8);
+  assert.equal(sent.length, 0);
+  tick(20, 20, 20, 8);
+  assert.equal(sent.pop().fps, 30);
+  // It falls behind at 30 again: back to 20, and no more tries this session.
+  clock += 10000;
+  for (let i = 0; i < 4; i++) tick(30, 12, 12, 40);
+  assert.equal(sent.pop().fps, 20);
+  assert.equal(context.fpsProbeFailed, true);
+  clock += 10000;
+  for (let i = 0; i < 300; i++) tick(20, 20, 20, 8);
+  assert.equal(sent.length, 0);
+  // A rate picked in Settings is left alone, and old hosts are never asked.
+  context.fpsChoice = 60; context.streamFps = 60; context.fpsProbeFailed = false;
+  for (let i = 0; i < 10; i++) tick(60, 9, 9, 75);
+  context.fpsChoice = null; context.hostInfo = {hostBuild:'2026.12.01.1', fps:60};
+  for (let i = 0; i < 10; i++) tick(60, 9, 9, 75);
+  assert.equal(sent.length, 0);
 });

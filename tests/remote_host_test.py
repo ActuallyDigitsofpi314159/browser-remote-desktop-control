@@ -283,6 +283,89 @@ class Smoothing(unittest.TestCase):
         self.assertEqual(frames, [[(0, (50, 50), "down")]])
 
 
+class FrameRate(unittest.TestCase):
+    """[2026.12.02] A slow receiver asks for fewer frames."""
+
+    def options(self, fps=None):
+        saved = rh.IS_MAC, rh.FFMPEG_EXE, rh.NVENC_INTRA_REFRESH
+        rh.IS_MAC, rh.FFMPEG_EXE, rh.NVENC_INTRA_REFRESH = False, "ffmpeg", False
+        try:
+            selected = {"adapter": 0, "output": 0, "encoder": "nvenc", "width": 1366, "height": 768}
+            if fps is not None:
+                selected["fps"] = fps
+            return rh.build_ffmpeg(selected, "sharp", None, True)
+        finally:
+            rh.IS_MAC, rh.FFMPEG_EXE, rh.NVENC_INTRA_REFRESH = saved
+
+    def test_only_known_rates_and_never_above_the_host(self):
+        self.assertEqual(rh.receiver_fps(30), 30)
+        self.assertEqual(rh.receiver_fps(30.0), 30)
+        for bad in (None, True, "30", 29, 0, -30, 1000):
+            self.assertIsNone(rh.receiver_fps(bad), bad)
+        self.assertEqual(rh.stream_fps({}), rh.FPS)
+        self.assertEqual(rh.stream_fps({"fps": 30}), min(30, rh.FPS))
+        self.assertEqual(rh.stream_fps(None), rh.FPS)
+
+    def test_capture_runs_at_the_receivers_rate(self):
+        command = self.options(30)
+        grab = next(part for part in command if part.startswith("ddagrab="))
+        self.assertIn(":framerate=30:", grab)
+        # the same keyframe spacing in seconds
+        self.assertEqual(command[command.index("-g") + 1], str(round(rh.GOP * 30 / rh.FPS)))
+        default = self.options()
+        self.assertIn(f":framerate={rh.FPS}:", next(part for part in default if part.startswith("ddagrab=")))
+        self.assertEqual(default[default.index("-g") + 1], str(rh.GOP))
+
+    def test_fps_message_swaps_the_capture_and_answers(self):
+        class Pipeline:
+            def __init__(self):
+                self.asked = []
+
+            async def set_fps(self, fps):
+                self.asked.append(fps)
+                selected["fps"] = fps
+                return True
+
+        async def run():
+            channel, pipeline = Channel(), Pipeline()
+            rh.handle_control_message(channel, json.dumps({"type": "fps", "fps": 30, "auto": True}),
+                                      selected=selected, pipeline=pipeline)
+            rh.handle_control_message(channel, json.dumps({"type": "fps", "fps": 31}),
+                                      selected=selected, pipeline=pipeline)
+            await asyncio.sleep(0.01)
+            return channel, pipeline
+
+        selected = {}
+        channel, pipeline = asyncio.run(run())
+        self.assertEqual(pipeline.asked, [30], "odd rates are ignored")
+        self.assertEqual(channel.sent, [{"type": "fps", "fps": 30}])
+
+    def test_pipeline_keeps_the_old_rate_if_the_new_capture_fails(self):
+        pipeline = rh.CapturePipeline.__new__(rh.CapturePipeline)
+        pipeline.selected, pipeline.restarts, pipeline.swap = {"width": 1366}, 0, None
+        pipeline.rate = type("Rate", (), {"cap": None})()
+
+        async def run():
+            pipeline.swap = asyncio.Lock()
+
+            async def broken(cap):
+                raise RuntimeError("no capture")
+            pipeline.replace = broken
+            with self.assertRaises(RuntimeError):
+                await pipeline.set_fps(30)
+            self.assertNotIn("fps", pipeline.selected)
+
+            async def works(cap):
+                pass
+            pipeline.replace = works
+            self.assertTrue(await pipeline.set_fps(30))
+            self.assertFalse(await pipeline.set_fps(30), "already at 30")
+
+        asyncio.run(run())
+        self.assertEqual(pipeline.selected["fps"], 30)
+        self.assertEqual(pipeline.restarts, 1)
+
+
 class Turning(unittest.TestCase):
     def test_screen_messages_reach_the_session(self):
         seen = []

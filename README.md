@@ -49,7 +49,7 @@ The host window shows a **Connection blob**. Treat it like a password: it contai
    - Opened inside an HTML editor's preview or from a local file, it opens a new tab titled **Loading...** (allow pop-ups if asked).
 3. Open the menu with **⋮** at the top right (on touch screens, at the right edge). **Diagnostics** in the menu shows the connection path, latency, frame rate and bitrate.
 
-**Settings** on the connect page has sound, bandwidth (stable or adaptive), Windows text size, a connection speed test, and **Show the ⋮ menu button**. With the button off, open the menu by holding **Alt** for half a second, or by touching the screen with four fingers.
+**Settings** on the connect page has sound, bandwidth (stable or adaptive), Windows text size, frame rate, a connection speed test, and **Show the ⋮ menu button**. With the button off, open the menu by holding **Alt** for half a second, or by touching the screen with four fingers.
 
 ## Phones and tablets
 
@@ -177,6 +177,8 @@ DK Remote keeps every stage short:
 - **Playback:** the browser shows each frame as soon as it is decoded (zero playout delay; Chrome and Edge honour it). On the home network that is the whole story. Over the internet or a relay, where frames arrive in uneven bursts, or when the browser starts dropping frames, the receiver allows up to 40 ms of smoothing (`DK_PLAYOUT_MAX_MS`). Shown the moment they arrive, those bursts look like 20 FPS even when 60 arrive. Diagnostics → Playback says which is in use.
 - **On Windows:** the host opts out of background power throttling, runs above normal priority with 1 ms timers, and keeps the PC awake while it runs (`DK_KEEP_AWAKE=0` allows sleep).
 
+**Slow devices (frame rate):** a cheap Chromebook (a 2-core Celeron, for example) can receive 60 frames a second but not decode and show them all. Frames pile up, and the video stutters and falls seconds behind. **Settings → Frame rate → Automatic** (the default) handles it: 2-core devices start at 30 FPS, and if fewer than 70% of the arriving frames reach the screen for 4 seconds, the receiver asks the PC for fewer (60 → 30 → 20 → 15). The PC restarts the capture at the new rate, which shows as a brief softening. The rate that worked is remembered on that device. After 2 minutes of easy decoding it tries one step higher, and if that falls behind, it goes back and stays there for the session. You can also pick 60, 45, 30, 20 or 15 yourself, and choosing **Automatic** again forgets what it learned. Diagnostics → Capture / encoder shows the rate in use. Signs a device is too slow: **Decoded / presented FPS** and **Frame callback FPS** far below **Host send / received FPS**, and **Decode** above about 16 ms.
+
 **Picture:** the default is 14 Mbps, with peaks of 20 Mbps. With room on your network, raise it before starting the host, for example `$env:DK_BITRATE='30M'; $env:DK_MAXRATE='40M'` in PowerShell or `DK_BITRATE=30M DK_MAXRATE=40M ./start_mac.command` on a Mac.
 
 **Quality vs. bandwidth:** **Stable quality** keeps the bitrate, and **Adaptive bandwidth** lowers it when the network can't keep up. Each change restarts the encoder, which shows as a brief softening, so adaptive changes only for congestion that lasts several seconds, and at most every 20 seconds. Use stable unless the network really can't carry the stream. **Sharp** in the host window gives the cleanest text.
@@ -206,7 +208,7 @@ Set these as environment variables before starting the host (for example `$env:D
 
 | Variable | Default | What it does |
 |---|---|---|
-| `DK_FPS` | `60` | Frame rate; no higher than the display's refresh rate |
+| `DK_FPS` | `60` | Frame rate; no higher than the display's refresh rate. A receiver can ask for less (Settings → Frame rate), never more |
 | `DK_BITRATE` / `DK_MAXRATE` | `14M` / `20M` | Video bitrate target and peak |
 | `DK_ENCODER` | `auto` | `nvenc`, `amf`, `mf`, `qsv` or `videotoolbox` |
 | `DK_CAPTURE_DISPLAY` | saved choice | `primary`, `virtual`, `virtual-auto` or `manual` |
