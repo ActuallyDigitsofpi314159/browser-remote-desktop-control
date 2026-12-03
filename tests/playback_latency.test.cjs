@@ -46,18 +46,28 @@ function peerContext(onPeer, extra = {}) {
     setTimeout:()=>1,clearTimeout(){},gameMouse:false,soundEnabled:true,pc:null,wantConnection:false,
     connectAttempt:0,iceServers:null,turnAvailable:false,relaySmoothing:null,
     clockSamples:[],hostClockOffset:null,shownFrames:new Map(),hostFrames:new Map(),e2eMeasuredAt:0,
-    startFps:()=>60,streamFps:60,fpsBehind:0,fpsHealthy:0,fpsGraceUntil:0,fpsProbe:null,fpsProbeFailed:false}, extra));
+    startFps:()=>60,streamFps:60,fpsBehind:0,fpsHealthy:0,fpsGraceUntil:0,fpsProbe:null,fpsProbeFailed:false,
+    wantHardwareDecoder:()=>false,checkDecodeCaps(){},hwDecode:false}, extra));
   vm.runInContext(source('function connect(', 'function scheduleDisconnectedRecovery('), context);
   return context;
 }
 
-test('the receiver uses the browser decoder with no encoded-frame transform', async () => {
+test('by default the receiver uses the browser decoder with no encoded-frame transform', async () => {
   let peer;
   peerContext(value => { peer = value; }).connect(true);
   await new Promise(setImmediate);
   assert.equal('encodedInsertableStreams' in peer.config, false);
   assert.deepEqual(peer.kinds, [['video', 'recvonly'], ['audio', 'recvonly']]);
   assert.deepEqual(JSON.parse(JSON.stringify(peer.config.iceServers)), [{urls:'stun:stun.cloudflare.com:3478'}]);
+});
+
+test('the GPU decoder takes encoded frames only when chosen (or switched to)', async () => {
+  let peer;
+  const context = peerContext(value => { peer = value; }, {wantHardwareDecoder:() => true});
+  context.connect(true);
+  await new Promise(setImmediate);
+  assert.equal(peer.config.encodedInsertableStreams, true);
+  assert.equal(context.hwDecode, true);
 });
 
 test('TURN relay logins from the host are used for the peer', async () => {
@@ -151,8 +161,48 @@ test('phones ask for the area the stream is shown in, inside the safe area', () 
   assert.deepEqual(JSON.parse(JSON.stringify(bare.safeInsets())), {top:0, right:0, bottom:0, left:0}, 'no probe, no insets');
 });
 
-test('playback mode no longer depends on WebCodecs or encoded streams', () => {
-  assert.doesNotMatch(html, /RTCRtpScriptTransform|createEncodedStreams|VideoDecoder|encodedInsertableStreams/);
+test('the GPU decoder is used only where it works, and Automatic switches to it before lowering the frame rate', () => {
+  const store = {}, sent = [], reconnects = [];
+  const context = vm.createContext({Math, Number, String, parseInt, Date, performance,
+    localStorage:{getItem:k => store[k] ?? null, setItem:(k, v) => { store[k] = v; }, removeItem:k => { delete store[k]; }},
+    VideoDecoder:function(){}, EncodedVideoChunk:function(){}, MediaStreamTrackGenerator:function(){},
+    RTCRtpReceiver:{prototype:{createEncodedStreams(){}}}, decoderChoice:'auto', hwDecode:false, hwBroken:false,
+    hwCapable:true, notifyInput(){}, scheduleReconnect:m => reconnects.push(m), sendControl:m => sent.push(m)});
+  vm.runInContext(source('function hwSupported(', 'function avcCodec('), context);
+  assert.equal(context.wantHardwareDecoder(), false, 'Automatic starts with the browser decoder');
+  assert.equal(context.tryHardwareDecoder(), true);
+  assert.match(reconnects[0], /hardware video decoder/);
+  assert.equal(context.wantHardwareDecoder(), true, 'remembered on this device');
+  store.dkHwDecode = 'off';
+  assert.equal(context.tryHardwareDecoder(), false, 'not again after it failed here');
+  context.hwCapable = false; delete store.dkHwDecode;
+  assert.equal(context.tryHardwareDecoder(), false, 'not where the GPU decoder is unavailable');
+  context.decoderChoice = 'browser';
+  assert.equal(context.wantHardwareDecoder(), false);
+  context.decoderChoice = 'hardware';
+  assert.equal(context.wantHardwareDecoder(), true);
+  context.hwBroken = true;
+  assert.equal(context.wantHardwareDecoder(), false, 'falls back for the session after errors');
+  delete context.MediaStreamTrackGenerator; context.hwBroken = false;
+  assert.equal(context.wantHardwareDecoder(), false, 'browsers without it (Safari, Firefox)');
+});
+
+test('keyframes are marked to allow lost frames, and the codec is read from them', () => {
+  const context = vm.createContext({});
+  vm.runInContext(source('function avcCodec(', 'function hwStart('), context);
+  // A real x264 baseline SPS (1366x768, with an emulation-prevention byte) + PPS + slice start.
+  const sps = [0x67,0x42,0xc0,0x2a,0xda,0x01,0x58,0x18,0x79,0xb8,0x40,0x00,0x00,0x03,0x00,0x40,0x00,0x00,0x1e,0x23,0xc6,0x0c,0xa8];
+  const data = new Uint8Array([0,0,0,1,...sps,0,0,0,1,0x68,0xce,0x0f,0xc8,0,0,0,1,0x65,0x88,0x84]);
+  assert.equal(context.avcCodec(data), 'avc1.42C02A');
+  const before = Array.from(data);
+  assert.equal(context.allowFrameGaps(data), true);
+  const changed = Array.from(data).map((v, i) => v ^ before[i]).filter(Boolean);
+  assert.equal(changed.length, 1, 'one bit in one byte');
+  // (checked against FFmpeg-style parsing: only gaps_in_frame_num_value_allowed_flag changes)
+  assert.equal(data[9], 0x81, 'the flag after max_num_ref_frames (same bytes as the FFmpeg-checked patch)');
+  assert.equal(context.allowFrameGaps(data), true, 'already allowed');
+  assert.equal(context.allowFrameGaps(new Uint8Array([0,0,0,1,0x67,100,0,40,0xac])), false, 'not High profile');
+  assert.equal(context.allowFrameGaps(new Uint8Array([0,0,0,1,0x65,0x88])), false, 'no SPS');
 });
 
 test('autoplay suspension is explained immediately even if resume stays pending', async () => {
@@ -251,9 +301,13 @@ test('a slow device asks for fewer frames, and tries more again only when it has
     fpsProbe:null, fpsProbeFailed:false, hostInfo:{hostBuild:'2026.12.02.1', fps:60}, metrics:{}, renderFps:null,
     document:{hidden:false}, navigator:{hardwareConcurrency:2},
     localStorage:{getItem:k => store[k] ?? null, setItem:(k, v) => { store[k] = v; }},
-    sendControl:m => sent.push(m), logLine(){}, notifyInput:m => notices.push(m)});
+    sendControl:m => sent.push(m), logLine(){}, notifyInput:m => notices.push(m), tryHardwareDecoder:() => false,
+    hwDecode:false, decoderChoice:'auto'});
   vm.runInContext(source('function startFps(', 'function smooth('), context);
-  assert.equal(context.startFps(), 30, '2-core devices start at 30');
+  assert.equal(context.startFps(), 60, 'every device starts at 60');
+  store.dkAutoFps = '30';
+  assert.equal(context.startFps(), 60, 'rates learned by the 2026.12.02 build are forgotten');
+  delete store.dkAutoFps;
   const tick = (got, done, shown, decode) => {
     Object.assign(context.metrics, {receivedFps:got, decodedFps:done, decode});
     context.renderFps = shown; clock += 1000; context.checkFrameRate();
@@ -263,7 +317,7 @@ test('a slow device asks for fewer frames, and tries more again only when it has
   assert.equal(sent.length, 0, 'not on a short blip');
   tick(51, 9, 1.3, 75);
   assert.equal(JSON.stringify(sent.pop()), JSON.stringify({type:'fps', fps:30, auto:true}));
-  assert.equal(store.dkAutoFps, '30', 'remembered for next time');
+  assert.equal(store.dkAutoFps2, '30', 'remembered for next time');
   assert.match(notices.pop(), /couldn't keep up with 60 FPS/);
   // Right after a change there's a grace period.
   for (let i = 0; i < 5; i++) tick(30, 10, 10, 60);

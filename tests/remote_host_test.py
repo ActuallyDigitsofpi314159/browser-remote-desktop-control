@@ -340,6 +340,13 @@ class FrameRate(unittest.TestCase):
         self.assertEqual(pipeline.asked, [30], "odd rates are ignored")
         self.assertEqual(channel.sent, [{"type": "fps", "fps": 30}])
 
+    def test_receiver_can_ask_for_a_keyframe(self):
+        asked = []
+        pipeline = type("P", (), {"request_keyframe": lambda self: asked.append(1)})()
+        rh.handle_control_message(Channel(), json.dumps({"type": "keyframe"}), pipeline=pipeline)
+        self.assertEqual(asked, [1])
+        rh.handle_control_message(Channel(), json.dumps({"type": "keyframe"}), pipeline=None)  # no session: ignored
+
     def test_pipeline_keeps_the_old_rate_if_the_new_capture_fails(self):
         pipeline = rh.CapturePipeline.__new__(rh.CapturePipeline)
         pipeline.selected, pipeline.restarts, pipeline.swap = {"width": 1366}, 0, None
@@ -364,6 +371,20 @@ class FrameRate(unittest.TestCase):
         asyncio.run(run())
         self.assertEqual(pipeline.selected["fps"], 30)
         self.assertEqual(pipeline.restarts, 1)
+
+
+class HostSkipsStun(unittest.TestCase):
+    """[2026.12.03] The internet backup watcher says the PC's internet is down."""
+    def test_host_reads_the_watchers_state(self):
+        path = os.path.join(tempfile.mkdtemp(), "internet.json")
+        self.assertFalse(rh.pc_internet_down(path))
+        with open(path, "w") as f:
+            json.dump({"direct": "down", "at": 1000}, f)
+        self.assertTrue(rh.pc_internet_down(path, now=1010))
+        self.assertFalse(rh.pc_internet_down(path, now=1100), "an old note (watcher stopped) doesn't count")
+        with open(path, "w") as f:
+            json.dump({"direct": "up", "at": 1000}, f)
+        self.assertFalse(rh.pc_internet_down(path, now=1010))
 
 
 class Turning(unittest.TestCase):

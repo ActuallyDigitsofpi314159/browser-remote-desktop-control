@@ -37,7 +37,7 @@ except ImportError:  # Older checkouts without the display manager.
 HOST = "127.0.0.1"
 BIND_HOST = os.environ.get("DK_BIND_HOST", HOST)
 PORT = 8765
-BUILD_VERSION = "2026.12.02.1"
+BUILD_VERSION = "2026.12.03.1"
 IS_MAC = sys.platform == "darwin"
 FPS = int(os.environ.get("DK_FPS", "60"))
 # [2026.12.02] Frame rates a receiver may ask for (a slow Chromebook can't
@@ -2023,6 +2023,7 @@ class CapturePipeline:
         self.restarts = 0
         self.retired = []
         self.swap = asyncio.Lock()
+        self.request_keyframe = None  # (set by install_keyframe_requests)
 
     async def replace(self, cap):
         """Start a new capture (new bitrate or display size); switch at its first IDR."""
@@ -2152,14 +2153,22 @@ def install_keyframe_requests(sender, pipeline):
             print("[video] Could not send a keyframe:", exc)
         state["next"] = time.monotonic() + 1.0
 
-    async def handle(packet):
-        if (isinstance(packet, RtcpPsfbPacket) and packet.fmt in (1, 4) and not pipeline.closed
-                and time.monotonic() >= state["next"] and not pipeline.swap.locked()
+    def request():
+        if (not pipeline.closed and time.monotonic() >= state["next"] and not pipeline.swap.locked()
                 and (state["task"] is None or state["task"].done())):
             state["task"] = asyncio.create_task(keyframe())
+            return True
+        return False
+
+    async def handle(packet):
+        if isinstance(packet, RtcpPsfbPacket) and packet.fmt in (1, 4):
+            request()
         await original(packet)
 
     sender._handle_rtcp_packet = handle
+    # [2026.12.03] the receiver's hardware decoder asks over the control channel
+    # (its frames skip the browser's own decoder, which would send the PLI)
+    pipeline.request_keyframe = request
 
 
 def retain_retransmissions():
@@ -2257,6 +2266,11 @@ def _handle_control_message(channel, raw, track=None, selected=None, audio=None,
         # The receiver turned, or asked for another Windows text size.
         if resize and isinstance(msg.get("screen"), dict):
             resize(msg["screen"])
+        return
+    if kind == "keyframe":
+        # [2026.12.03] the receiver's hardware decoder (re)starts and needs a full picture
+        if pipeline is not None and callable(getattr(pipeline, "request_keyframe", None)):
+            pipeline.request_keyframe()
         return
     if kind == "fps":
         # [2026.12.02] The receiver can't keep up (or the user picked a rate).
@@ -2557,9 +2571,27 @@ def pi_turn_answers(url, timeout=0.6):
     return ok
 
 
+def pc_internet_down(path=None, now=None):
+    """[2026.12.03] The internet backup watcher (pi_internet.py) says this PC can't
+    open new internet connections right now."""
+    path = path or os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+                                "DKRemote", "internet.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data.get("direct") == "down" and (now or time.time()) - float(data.get("at", 0)) < 30
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
 def host_ice_servers():
     """STUN, plus the Pi's relay for this host's side when it is set up and up."""
     servers = [RTCIceServer(urls="stun:stun.cloudflare.com:3478")]
+    if pc_internet_down():
+        # Its address lookup can't work and would only hold up the connection: the
+        # video goes through the Pi's relay (over the home network) instead.
+        print("[turn] This PC's internet is down (internet backup): skipping STUN, using the Pi relay.")
+        servers = []
     try:
         config = load_turn_config()
     except ValueError as exc:

@@ -49,7 +49,7 @@ The host window shows a **Connection blob**. Treat it like a password: it contai
    - Opened inside an HTML editor's preview or from a local file, it opens a new tab titled **Loading...** (allow pop-ups if asked).
 3. Open the menu with **⋮** at the top right (on touch screens, at the right edge). **Diagnostics** in the menu shows the connection path, latency, frame rate and bitrate.
 
-**Settings** on the connect page has sound, bandwidth (stable or adaptive), Windows text size, frame rate, a connection speed test, and **Show the ⋮ menu button**. With the button off, open the menu by holding **Alt** for half a second, or by touching the screen with four fingers.
+**Settings** on the connect page has sound, bandwidth (stable or adaptive), Windows text size, video decoder, frame rate, a connection speed test, and **Show the ⋮ menu button**. With the button off, open the menu by holding **Alt** for half a second, or by touching the screen with four fingers.
 
 ## Phones and tablets
 
@@ -136,13 +136,25 @@ If you have a Pi (or other Linux box) at home with a Cloudflare login, run this 
 powershell -NoProfile -ExecutionPolicy Bypass -File .\setup_pi_relay.ps1 -Pi you@yourpi.local -Hostname remote.example.com
 ```
 
-Over SSH it sets up three things:
+Over SSH it sets up four things:
 
 1. **The permanent address** (as above).
 2. **A backup connector on the Pi.** New connections still arrive while the PC's internet is down, through the Pi over the home network. A firewall rule lets only the Pi reach DK Remote.
 3. **A video relay on the Pi** (TURN, see below). Skip it with `-NoMediaRelay`.
+4. **An internet backup for the PC** (below). Skip it with `-NoInternetBackup`; add `-InternetBackupOnly` to set up just this.
 
 Give the PC and the Pi fixed addresses in your router, or run the script again if one changes. Add `-Overwrite` if the address still points to an old, deleted DK Remote tunnel.
+
+### Internet backup through the Pi
+
+Some home connections get into a state where the PC's **new** connections fail while the ones already open carry on: the router stops taking new connections from the PC, or DNS stops answering. The Pi, on the same network, is often fine. The internet backup uses it:
+
+- **On the Pi:** a small web proxy (`tinyproxy`, port 3128, home network only) that only the PC may use (`setup_pi_internet.sh`).
+- **On the PC:** a watcher (`pi_internet.py`, the **DK Remote Internet Backup** task, started at sign-in, no window). Every 5 seconds it tries new connections to the internet (by address, and by name). After two failed checks in a row (about 7 seconds), if the Pi's proxy works, it sets Windows' proxy setting to the Pi. New connections (gmail.com in the browser, Windows Update, and the many apps that follow Windows' setting) are then made by the Pi and handed to the PC. Connections that are already open aren't touched. After 30 seconds of the PC's own connection working again, the old setting comes back.
+- **DK Remote** itself: while the backup is in use, the host skips its internet address lookup (STUN) and sends the video through the Pi's relay, so connecting doesn't wait on a lookup that can't work. Signaling already arrives through the Pi's tunnel connector.
+- **Not covered:** apps that ignore Windows' proxy setting (many games, and voice or video calls over UDP), and a PC that has lost its link to the router altogether (the Pi is reached over that same link).
+- **Check it:** `.\.venv\Scripts\python.exe pi_internet.py status`. Log: `%LOCALAPPDATA%\DKRemote\internet.log`. `pi_internet.py off` puts Windows' proxy setting back by hand. After a `git pull`, the watcher restarts itself with the new code.
+- If it isn't the router or DNS, but Windows itself running out of connections (an app leaking them), routing through the Pi can't help: reaching the Pi needs a new connection too. The `Internet check` script tells these apart.
 
 ### When the receiver says "ICE failed" (TURN relays)
 
@@ -177,7 +189,14 @@ DK Remote keeps every stage short:
 - **Playback:** the browser shows each frame as soon as it is decoded (zero playout delay; Chrome and Edge honour it). On the home network that is the whole story. Over the internet or a relay, where frames arrive in uneven bursts, or when the browser starts dropping frames, the receiver allows up to 40 ms of smoothing (`DK_PLAYOUT_MAX_MS`). Shown the moment they arrive, those bursts look like 20 FPS even when 60 arrive. Diagnostics → Playback says which is in use.
 - **On Windows:** the host opts out of background power throttling, runs above normal priority with 1 ms timers, and keeps the PC awake while it runs (`DK_KEEP_AWAKE=0` allows sleep).
 
-**Slow devices (frame rate):** a cheap Chromebook (a 2-core Celeron, for example) can receive 60 frames a second but not decode and show them all. Frames pile up, and the video stutters and falls seconds behind. **Settings → Frame rate → Automatic** (the default) handles it: 2-core devices start at 30 FPS, and if fewer than 70% of the arriving frames reach the screen for 4 seconds, the receiver asks the PC for fewer (60 → 30 → 20 → 15). The PC restarts the capture at the new rate, which shows as a brief softening. The rate that worked is remembered on that device. After 2 minutes of easy decoding it tries one step higher, and if that falls behind, it goes back and stays there for the session. You can also pick 60, 45, 30, 20 or 15 yourself, and choosing **Automatic** again forgets what it learned. Diagnostics → Capture / encoder shows the rate in use. Signs a device is too slow: **Decoded / presented FPS** and **Frame callback FPS** far below **Host send / received FPS**, and **Decode** above about 16 ms.
+**Slow devices (GPU decoder):** a cheap Chromebook (a 2-core Celeron, for example) can receive 60 frames a second, but if Chrome decodes WebRTC video in software it only manages 10 or so, and the picture stutters and falls behind. A page can't make Chrome's WebRTC decoder use the GPU, but it can decode itself with WebCodecs, which does. **Settings → Video decoder**:
+- **Automatic** (the default) starts with the browser's own decoder. If fewer than 70% of the arriving frames reach the screen for 4 seconds, it switches to the GPU decoder (one reconnect) and remembers that for this device.
+- **Hardware (GPU, WebCodecs)** always uses it. **Browser** never does. Chrome and Edge only; Safari and Firefox always use the browser's decoder.
+- How it works: the frames are taken from WebRTC before its decoder (an encoded-frame transform), decoded on the GPU, and shown in the same video element, with no jitter buffer. An earlier build tried this and froze after packet loss: Chrome hands frames over before checking that the ones they depend on arrived, and its GPU decoder stops at a gap. Now each keyframe is marked to allow gaps (`gaps_in_frame_num_value_allowed_flag`), so the decoder carries on and the encoder's intra-refresh repairs the picture within a second. Frames that arrive late, after a newer one, are dropped. If the screen can't keep up, decoded pictures are skipped rather than queued. After repeated decoder errors it goes back to the browser's decoder.
+- Diagnostics → **Codec / decoder** says which decoder is in use and what this device supports (`WebRTC hardware/software`, `WebCodecs GPU yes/no`).
+- **More bits per frame doesn't help.** Decoding work grows with the picture size and the number of frames, and a little with the bitrate, so a higher bitrate makes decoding slower, not faster. The GPU decoder takes it off the CPU instead.
+
+**Frame rate:** **Settings → Frame rate → Automatic** keeps 60 FPS. Only if frames still pile up with the GPU decoder (or where it isn't available) does it ask the PC for fewer (60 → 30 → 20 → 15). It remembers the rate on that device, and after 2 minutes of easy decoding it tries one step higher. You can also pick 60, 45, 30, 20 or 15 yourself. Signs a device is too slow: **Decoded / presented FPS** and **Frame callback FPS** far below **Host send / received FPS**, and **Decode** above about 16 ms.
 
 **Picture:** the default is 14 Mbps, with peaks of 20 Mbps. With room on your network, raise it before starting the host, for example `$env:DK_BITRATE='30M'; $env:DK_MAXRATE='40M'` in PowerShell or `DK_BITRATE=30M DK_MAXRATE=40M ./start_mac.command` on a Mac.
 
@@ -253,5 +272,6 @@ Set these as environment variables before starting the host (for example `$env:D
 | `remote_settings.json` | Host window choices |
 | `remote_tunnel.json` | The named tunnel's token |
 | `remote_turn.json` | Relay keys and the Pi relay's secret |
+| `pi_internet.json` | The address of the internet backup proxy on the Pi |
 
 **Tests:** `python -m unittest discover -s tests -p "*_test.py"` (the media packages are stubbed) and `node --test tests/*.cjs`.
