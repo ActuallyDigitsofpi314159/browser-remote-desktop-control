@@ -22,7 +22,7 @@
 #                            connections still work while the PC's internet is
 #                            down (setup_pi_relay.ps1 on the PC sets this up)
 
-set -euo pipefail
+set -eEuo pipefail
 
 TUNNEL="${DK_REMOTE_TUNNEL:-dk-remote}"
 TMP_CERT=""
@@ -30,8 +30,13 @@ TMP_CERT=""
 ok()   { printf '  \033[32m✓\033[0m %s\n' "$*"; }
 info() { printf '  · %s\n' "$*"; }
 bad()  { printf '  \033[31m✗\033[0m %s\n' "$*" >&2; }
-cleanup() { [ -n "$TMP_CERT" ] && rm -f "$TMP_CERT"; }
+# (an if, not "[ ... ] && rm": with set -e the false test became the script's exit
+# code, so a setup that had worked reported failure and setup_pi_relay.ps1 stopped)
+cleanup() { if [ -n "$TMP_CERT" ]; then rm -f "$TMP_CERT"; fi; }
 trap cleanup EXIT
+# Anything that fails without its own message says what it was.
+# ($BASH_COMMAND is the command as written: variables such as the token are not expanded.)
+trap 'bad "Stopped on line $LINENO of setup_remote_tunnel.sh: $BASH_COMMAND (exit code $?)"' ERR
 
 if ! command -v cloudflared >/dev/null 2>&1; then
   bad "cloudflared is not installed. Run the DASH Parkour setup on this Pi first."
@@ -119,7 +124,7 @@ else
   fi
 fi
 
-TOKEN="$(cf token "$TUNNEL" 2>/dev/null | tr -d '[:space:]')"
+TOKEN="$(cf token "$TUNNEL" 2>/dev/null | tr -d '[:space:]' || true)"
 [ -n "$TOKEN" ] || { bad "Could not read the tunnel token (cloudflared may be too old: sudo apt upgrade cloudflared)."; exit 1; }
 ok "Tunnel token ready"
 

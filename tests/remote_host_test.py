@@ -193,6 +193,78 @@ class Pulsing(unittest.TestCase):
             self.assertEqual(seen, [1, 1, 1, 1, 15], "aiortc still sees every packet")
         asyncio.run(run())
 
+    def test_gpu_receivers_browser_plis_start_no_new_capture(self):
+        # Its browser asks for keyframes about twice a second (its own decoder gets no
+        # frames); each answer was a new capture. It asks over the control channel instead.
+        class Psfb:
+            def __init__(self, fmt):
+                self.fmt = fmt
+        sys.modules["aiortc.rtp"].RtcpPsfbPacket = Psfb
+
+        class Pipeline:
+            closed = False
+            rate = types.SimpleNamespace(cap=1)
+
+            def __init__(self):
+                self.swap = asyncio.Lock()
+                self.replaced = 0
+
+            async def replace(self, cap):
+                self.replaced += 1
+
+        async def run():
+            async def original(packet):
+                pass
+            sender = types.SimpleNamespace(_handle_rtcp_packet=original)
+            pipeline = Pipeline()
+            rh.install_keyframe_requests(sender, pipeline)
+            rh.handle_control_message(Channel(), json.dumps({"type": "decoder", "hardware": True}), pipeline=pipeline)
+            saved = rh.time.monotonic
+            rh.time.monotonic = lambda: saved() + 3
+            try:
+                for _ in range(4):
+                    await sender._handle_rtcp_packet(Psfb(1))
+                    await asyncio.sleep(0.01)
+                self.assertEqual(pipeline.replaced, 0, "the browser's PLIs are ignored")
+                self.assertEqual(pipeline.keyframe_state["ignored"], 4)
+                rh.handle_control_message(Channel(), json.dumps({"type": "keyframe"}), pipeline=pipeline)
+                await asyncio.sleep(0.01)
+                self.assertEqual(pipeline.replaced, 1, "its own request still gets a keyframe")
+                self.assertEqual(pipeline.keyframe_swaps, 1)
+                rh.handle_control_message(Channel(), json.dumps({"type": "decoder", "hardware": False}), pipeline=pipeline)
+                rh.time.monotonic = lambda: saved() + 6
+                await sender._handle_rtcp_packet(Psfb(4))
+                await asyncio.sleep(0.01)
+                self.assertEqual(pipeline.replaced, 2, "the browser's decoder: its PLIs count again")
+            finally:
+                rh.time.monotonic = saved
+        asyncio.run(run())
+
+    def test_candidate_gathering_waits_at_most_a_moment_for_stun(self):
+        calls = []
+
+        class Connection:
+            async def get_component_candidates(self, component, addresses, timeout=5):
+                calls.append(timeout)
+                return []
+        saved = sys.modules.get("aioice"), sys.modules.get("aioice.ice")
+        ice = types.ModuleType("aioice.ice")
+        ice.Connection = Connection
+        package = types.ModuleType("aioice")
+        package.ice = ice
+        sys.modules["aioice"], sys.modules["aioice.ice"] = package, ice
+        try:
+            rh.shorten_ice_gathering(1.5)
+            rh.shorten_ice_gathering(1.5)  # (only once)
+            asyncio.run(Connection().get_component_candidates(component=1, addresses=[]))
+            self.assertEqual(calls, [1.5])
+        finally:
+            for name, module in zip(("aioice", "aioice.ice"), saved):
+                if module is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = module
+
 
 class DisplayDefaults(unittest.TestCase):
     def test_virtual_auto_is_the_default_when_the_mtt_driver_is_installed(self):
@@ -371,6 +443,77 @@ class FrameRate(unittest.TestCase):
         asyncio.run(run())
         self.assertEqual(pipeline.selected["fps"], 30)
         self.assertEqual(pipeline.restarts, 1)
+
+
+class IntelMac(unittest.TestCase):
+    """[2026.12.03.2] Intel Mac hosts: lighter capture and encode, 30 FPS on a big screen."""
+
+    def setUp(self):
+        self.saved = (rh.IS_MAC, rh.IS_INTEL_MAC, rh.FPS_CHOSEN, rh.FFMPEG_EXE, rh.VT_PRIO_SPEED, rh.FPS)
+        rh.IS_MAC, rh.IS_INTEL_MAC, rh.FPS_CHOSEN, rh.FFMPEG_EXE, rh.VT_PRIO_SPEED, rh.FPS = True, True, False, "ffmpeg", True, 60
+
+    def tearDown(self):
+        rh.IS_MAC, rh.IS_INTEL_MAC, rh.FPS_CHOSEN, rh.FFMPEG_EXE, rh.VT_PRIO_SPEED, rh.FPS = self.saved
+
+    def command(self, selected):
+        selected = dict({"adapter": 0, "output": 0, "encoder": "videotoolbox", "width": 1440, "height": 900}, **selected)
+        return rh.build_ffmpeg(selected, "sharp", None, False)
+
+    def test_a_big_retina_screen_streams_at_30(self):
+        self.assertEqual(rh.intel_mac_fps_cap((2880, 1800)), 30)
+        self.assertIsNone(rh.intel_mac_fps_cap((1920, 1200)))
+        self.assertIsNone(rh.intel_mac_fps_cap((1366, 768)))
+        self.assertEqual(rh.stream_fps({"fpsCap": 30}), 30)
+        self.assertEqual(rh.stream_fps({"fpsCap": 30, "fps": 20}), 20)
+        self.assertEqual(rh.stream_fps({"fpsCap": 30, "fps": 60}), 30)
+        command = self.command({"fpsCap": 30})
+        self.assertEqual(command[command.index("-framerate") + 1], "30")
+        self.assertEqual(command[command.index("-g") + 1], str(round(rh.GOP * 30 / rh.FPS)))
+
+    def test_dk_fps_and_apple_silicon_have_no_limit(self):
+        rh.FPS_CHOSEN = True
+        self.assertIsNone(rh.intel_mac_fps_cap((2880, 1800)))
+        rh.FPS_CHOSEN, rh.IS_INTEL_MAC = False, False
+        self.assertIsNone(rh.intel_mac_fps_cap((2880, 1800)))
+
+    def test_nv12_capture_and_speed_priority(self):
+        command = self.command({})
+        self.assertEqual(command[command.index("-pixel_format") + 1], "nv12")
+        self.assertLess(command.index("-pixel_format"), command.index("-i"))
+        self.assertEqual(command[command.index("-prio_speed") + 1], "1")
+        rh.VT_PRIO_SPEED = False  # (an FFmpeg without the option)
+        self.assertNotIn("-prio_speed", self.command({}))
+        rh.IS_INTEL_MAC = False  # Apple silicon: unchanged
+        command = self.command({})
+        self.assertNotIn("-pixel_format", command)
+        self.assertNotIn("-prio_speed", command)
+
+
+class SilentSpeakers(unittest.TestCase):
+    """[2026.12.03.2] Nothing playing: silent frames keep the audio stream steady."""
+
+    def test_silence_follows_the_clock_two_frames_behind(self):
+        track = rh.SpeakerLoopbackTrack.__new__(rh.SpeakerLoopbackTrack)
+        sent = []
+        track.publish = sent.append
+        track.filled, track.last_fill = 0, None
+        n = track.SAMPLES
+        silence = bytes(n * 4)
+        # 80 ms on the clock since the last frame: frames up to 2 behind it go out
+        pts = track.fill_silence(0, 4 * n, silence)
+        self.assertEqual(pts, 2 * n)
+        self.assertEqual([frame[0] for frame in sent], [0, n])
+        self.assertTrue(all(frame[1] == silence for frame in sent))
+        # 20 ms later: one more frame, never closer to the clock than 2 frames
+        sent.clear()
+        self.assertEqual(track.fill_silence(pts, 5 * n, silence), 3 * n)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(track.fill_silence(3 * n, 5 * n, silence), 3 * n)
+        # a stall (a device reopened): no burst of old frames, it carries on from now
+        sent.clear()
+        self.assertEqual(track.fill_silence(3 * n, 500 * n, silence), 498 * n)
+        self.assertEqual(sent, [])
+        self.assertEqual(track.filled, 3)
 
 
 class HostSkipsStun(unittest.TestCase):

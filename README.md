@@ -30,7 +30,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\start_windows.ps1
 
 Setup installs Python 3.12, FFmpeg, cloudflared and the Python packages (in `.venv`). It reuses a working 64-bit Python 3.12; to point it at another one, add `-PythonPath 'C:\path\to\python.exe'`. Add `-VirtualDisplay` to also install the virtual display driver ([below](#windows-virtual-display)). Approve the administrator prompt when the host starts: it needs administrator rights to control elevated apps.
 
-**Mac** (Intel or Apple silicon; Apple silicon needs macOS 14 or newer). Install [Homebrew](https://brew.sh/), then in Terminal, in this folder:
+**Mac** (Apple silicon, or an Intel Mac from 2011 or later; macOS 11 or newer). Install [Homebrew](https://brew.sh/), then in Terminal, in this folder:
 
 ```bash
 bash setup_mac.sh
@@ -110,6 +110,10 @@ With no monitor plugged in at all, the virtual display is the only one while som
 ### Mac
 
 The Mac host streams the selected screen at its current resolution; enter its **Mac screen index** in the host window. For a screen sized to your receiver, create a virtual screen with [BetterDisplay](https://github.com/waydabber/BetterDisplay) and pick a mode with the receiver's pixel size (turn off HiDPI if the native pixel size differs).
+
+**Intel Macs:** the host sees the Intel chip and lightens the work. The screen is captured straight in the encoder's format (NV12, no CPU conversion), VideoToolbox runs in its speed mode, and on a screen bigger than 1920×1200 pixels (a Retina MacBook's own screen, for example 2880×1800) it streams at **30 FPS**, which the Intel encoder keeps up with. A 60 FPS stream there stutters and falls behind. For 60 FPS, pick a smaller mode, or a BetterDisplay screen the receiver's size, or start with `DK_FPS=60 ./start_mac.command`. The receiver's status line shows the chip and this note. Setup checks the hardware H.264 encoder; Intel Macs from before 2011 have none. On a MacBook, plug in the charger: on battery, macOS slows the Intel chip down.
+
+On every Mac, the host keeps the Mac from sleeping while it runs (`caffeinate`; the screen may still turn off). An Apple silicon Mac set up with the Intel Homebrew (in `/usr/local`) runs FFmpeg and Python under Rosetta, which is slower; setup and the host warn about it.
 
 For Mac system audio, install [BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole) (`brew install --cask blackhole-2ch`). In Audio MIDI Setup, make a Multi-Output Device with your speakers and BlackHole, and select it as the Mac's output. Then turn on **Send host speaker audio**. Without it, video and input still work.
 
@@ -192,17 +196,17 @@ DK Remote keeps every stage short:
 **Slow devices (GPU decoder):** a cheap Chromebook (a 2-core Celeron, for example) can receive 60 frames a second, but if Chrome decodes WebRTC video in software it only manages 10 or so, and the picture stutters and falls behind. A page can't make Chrome's WebRTC decoder use the GPU, but it can decode itself with WebCodecs, which does. **Settings → Video decoder**:
 - **Automatic** (the default) starts with the browser's own decoder. If fewer than 70% of the arriving frames reach the screen for 4 seconds, it switches to the GPU decoder (one reconnect) and remembers that for this device.
 - **Hardware (GPU, WebCodecs)** always uses it. **Browser** never does. Chrome and Edge only; Safari and Firefox always use the browser's decoder.
-- How it works: the frames are taken from WebRTC before its decoder (an encoded-frame transform), decoded on the GPU, and shown in the same video element, with no jitter buffer. An earlier build tried this and froze after packet loss: Chrome hands frames over before checking that the ones they depend on arrived, and its GPU decoder stops at a gap. Now each keyframe is marked to allow gaps (`gaps_in_frame_num_value_allowed_flag`), so the decoder carries on and the encoder's intra-refresh repairs the picture within a second. Frames that arrive late, after a newer one, are dropped. If the screen can't keep up, decoded pictures are skipped rather than queued. After repeated decoder errors it goes back to the browser's decoder.
+- How it works: the frames are taken from WebRTC before its decoder (an encoded-frame transform), decoded on the GPU, and shown in the same video element, with no jitter buffer. An earlier build tried this and froze after packet loss: Chrome hands frames over before checking that the ones they depend on arrived, and its GPU decoder stops at a gap. Now each keyframe is marked to allow gaps (`gaps_in_frame_num_value_allowed_flag`), so the decoder carries on and the encoder's intra-refresh repairs the picture within a second. Frames that arrive late, after a newer one, are dropped. The receiver notices a lost frame from the frame numbers (`frame_num`) and, when the PC's encoder has no intra-refresh, asks for a keyframe over the control channel. Chrome's own keyframe requests (PLI) are ignored for this receiver: its decoder gets no frames, so Chrome asks about twice a second, and each answer used to be a new capture (dips to a few frames a second and a blocky picture). If the screen can't keep up, decoded pictures are skipped rather than queued. After repeated decoder errors it goes back to the browser's decoder.
 - Diagnostics → **Codec / decoder** says which decoder is in use and what this device supports (`WebRTC hardware/software`, `WebCodecs GPU yes/no`).
 - **More bits per frame doesn't help.** Decoding work grows with the picture size and the number of frames, and a little with the bitrate, so a higher bitrate makes decoding slower, not faster. The GPU decoder takes it off the CPU instead.
 
-**Frame rate:** **Settings → Frame rate → Automatic** keeps 60 FPS. Only if frames still pile up with the GPU decoder (or where it isn't available) does it ask the PC for fewer (60 → 30 → 20 → 15). It remembers the rate on that device, and after 2 minutes of easy decoding it tries one step higher. You can also pick 60, 45, 30, 20 or 15 yourself. Signs a device is too slow: **Decoded / presented FPS** and **Frame callback FPS** far below **Host send / received FPS**, and **Decode** above about 16 ms.
+**Frame rate:** **Settings → Frame rate → Automatic** keeps 60 FPS. Only if frames still pile up with the GPU decoder (or where it isn't available) does it ask the PC for fewer (60 → 30 → 20 → 15). It remembers the rate on that device, and after 2 minutes of easy decoding it tries one step higher. You can also pick 60, 45, 30, 20 or 15 yourself. Signs a device is too slow: **Decoded / presented FPS** far below **Host send / received FPS**, and **Decode** above about 16 ms. (**Page callbacks / s** is how often the page's script gets a turn, not the video's frame rate: the video is put on the screen without it.)
 
 **Picture:** the default is 14 Mbps, with peaks of 20 Mbps. With room on your network, raise it before starting the host, for example `$env:DK_BITRATE='30M'; $env:DK_MAXRATE='40M'` in PowerShell or `DK_BITRATE=30M DK_MAXRATE=40M ./start_mac.command` on a Mac.
 
 **Quality vs. bandwidth:** **Stable quality** keeps the bitrate, and **Adaptive bandwidth** lowers it when the network can't keep up. Each change restarts the encoder, which shows as a brief softening, so adaptive changes only for congestion that lasts several seconds, and at most every 20 seconds. Use stable unless the network really can't carry the stream. **Sharp** in the host window gives the cleanest text.
 
-**Keyframes:** a keyframe is a complete picture, and in the small burst budget used for low latency each one makes the picture soften for a moment. So there are no routine keyframes: NVIDIA GPUs refresh the picture gradually (intra-refresh), and other encoders send one every 10 seconds. When the receiver loses part of the picture, it asks for a keyframe and gets one within about half a second.
+**Keyframes:** a keyframe is a complete picture, and in the small burst budget used for low latency each one makes the picture soften for a moment. So there are no routine keyframes: NVIDIA GPUs refresh the picture gradually (intra-refresh), and other encoders send one every 10 seconds. When the receiver loses part of the picture, it asks for a keyframe and gets one within about half a second. **Diagnostics → Capture / encoder** shows `intra-refresh` when it is on, and how many keyframe captures were made (each is a new capture: a few a session is normal, one every second or two is not).
 
 **On the same network:** for the shortest path, start the host with `DK_BIND_HOST=0.0.0.0` and connect to it by its LAN address. Allow port 8765 in the firewall.
 
@@ -233,6 +237,7 @@ Set these as environment variables before starting the host (for example `$env:D
 | `DK_CAPTURE_DISPLAY` | saved choice | `primary`, `virtual`, `virtual-auto` or `manual` |
 | `DK_GOP` | `600` (10 s) | Frames between routine keyframes (encoders without intra-refresh) |
 | `DK_INTRA_REFRESH` | `1` | `0` turns off NVENC's gradual refresh and uses `DK_GOP` keyframes |
+| `DK_ICE_GATHER_SECONDS` | `1.5` | How long the host waits for its internet address (STUN) and relay replies when a receiver connects. A network adapter with no internet (WSL, Hyper-V, a VPN that's off) never replies; aioice's own wait is 5 s |
 | `DK_NVENC_PRESET` | `p1` | NVENC preset for fast playback (the default). `p1` is the fastest, the same as Sunshine; `p4` trades about 1-2 ms per frame for slightly cleaner text |
 | `DK_TABLET_POSTURE` | `1` | `0` leaves Windows out of tablet posture for touch receivers |
 | `DK_DISPLAY_ADAPTER_INDEX` / `DK_DISPLAY_OUTPUT_INDEX` | `0` / `0` | The display for `manual` |
@@ -240,7 +245,8 @@ Set these as environment variables before starting the host (for example `$env:D
 | `DK_MAC_AUDIO_DEVICE` | `BlackHole 2ch` | Mac audio input for system sound |
 | `DK_BIND_HOST` | `127.0.0.1` | `0.0.0.0` accepts LAN connections directly |
 | `DK_PLAYOUT_MAX_MS` | `40` | Jitter smoothing over the internet and relays |
-| `DK_KEEP_AWAKE` | `1` | `0` lets the PC sleep while the host runs |
+| `DK_KEEP_AWAKE` | `1` | `0` lets the PC or Mac sleep while the host runs |
+| `DK_INTEL_MAC_60FPS_PIXELS` | `2304000` | Intel Macs: above this many screen pixels (1920×1200), 30 FPS unless `DK_FPS` is set |
 | `DK_TUNNEL_TOKEN` / `DK_TUNNEL_HOSTNAME` | | A named tunnel without `remote_tunnel.json` |
 | `DK_TUNNEL_PROTOCOL` | `auto` | `http2` if QUIC is blocked |
 
@@ -258,7 +264,7 @@ Set these as environment variables before starting the host (for example `$env:D
 - **Colours look washed out:** Windows HDR is on for the streamed display (the host window and the receiver say so). Turn it off in **Settings → System → Display → HDR**; the stream is 8-bit.
 - **A phone gets black bars and doesn't turn:** the host streams a physical monitor. Set **Capture display** to **virtual-auto** in the host window (the receiver shows a reminder).
 - **Choppy video:** look at Diagnostics for lost packets and dropped frames. Use a wired connection for the host if you can, or lower `DK_BITRATE`/`DK_MAXRATE`.
-- **No sound:** tap or click the stream once; browsers start audio only after a tap or click. The host captures Windows' default speaker and follows it when it changes (turning the monitors off removes their HDMI/DisplayPort speakers, and Windows picks another default); the host window says `Capturing host audio source: ...`. If that's a device you can't hear, choose your speakers in Windows' sound settings.
+- **No sound:** tap or click the stream once; browsers start audio only after a tap or click. The host captures Windows' default speaker and follows it when it changes (turning the monitors off removes their HDMI/DisplayPort speakers, and Windows picks another default); the host window says `Capturing host audio source: ...`. If that's a device you can't hear, choose your speakers in Windows' sound settings. When nothing is playing, Windows hands over no sound at all; the host then sends silence (a few bytes a frame) so the receiver's audio buffer stays small (Diagnostics → Audio jitter buffer, about 20–60 ms) instead of growing to a second, and sound that starts again isn't delayed.
 
 ## Updating, files and tests
 

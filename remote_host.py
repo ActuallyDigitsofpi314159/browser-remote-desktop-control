@@ -7,6 +7,7 @@ import hmac
 import json
 import math
 import os
+import platform
 import queue
 import re
 import secrets
@@ -37,9 +38,34 @@ except ImportError:  # Older checkouts without the display manager.
 HOST = "127.0.0.1"
 BIND_HOST = os.environ.get("DK_BIND_HOST", HOST)
 PORT = 8765
-BUILD_VERSION = "2026.12.03.1"
+BUILD_VERSION = "2026.12.03.2"
 IS_MAC = sys.platform == "darwin"
+
+
+def mac_chip():
+    """[2026.12.03.2] "intel", "apple", or "rosetta" (Intel Python on an Apple silicon Mac)."""
+    if not IS_MAC:
+        return ""
+    if platform.machine() == "arm64":
+        return "apple"
+    try:
+        translated = subprocess.run(["sysctl", "-n", "sysctl.proc_translated"], capture_output=True,
+                                    text=True, timeout=5).stdout.strip() == "1"
+    except Exception:
+        translated = False
+    return "rosetta" if translated else "intel"
+
+
+MAC_CHIP = mac_chip()
+IS_INTEL_MAC = MAC_CHIP == "intel"
 FPS = int(os.environ.get("DK_FPS", "60"))
+FPS_CHOSEN = "DK_FPS" in os.environ
+# [2026.12.03.2] Intel Macs: Quick Sync (through VideoToolbox) and the CPU can't keep up
+# with a big Retina screen at 60 FPS, which shows up as stutter and growing delay. Above
+# this many pixels an Intel Mac streams at 30 FPS unless DK_FPS is set.
+INTEL_MAC_60FPS_PIXELS = int(os.environ.get("DK_INTEL_MAC_60FPS_PIXELS", str(1920 * 1200)))
+INTEL_MAC_BIG_FPS = 30
+MAC_CHIP_LABEL = {"intel": "Intel", "apple": "Apple silicon", "rosetta": "Apple silicon (Intel Python, Rosetta)"}.get(MAC_CHIP, "")
 # [2026.12.02] Frame rates a receiver may ask for (a slow Chromebook can't
 # decode 60 a second; sending fewer frames keeps it smooth instead of stuttering).
 RECEIVER_FPS = (15, 20, 30, 45, 60)
@@ -106,6 +132,7 @@ AUDIO_ENABLED = not IS_MAC
 GOP = int(os.environ.get("DK_GOP", str(max(1, FPS * 10))))
 INTRA_REFRESH = os.environ.get("DK_INTRA_REFRESH", "1") != "0"
 NVENC_INTRA_REFRESH = False  # Set when FFmpeg's NVENC supports it.
+VT_PRIO_SPEED = False  # [2026.12.03.2] Set when FFmpeg's VideoToolbox has -prio_speed.
 if FPS < 1 or GOP < 1:
     raise ValueError("DK_FPS and DK_GOP must be positive integers")
 BASE = Path(__file__).resolve().parent
@@ -296,9 +323,29 @@ def tune_host_runtime():
         tune_windows_process()
 
 
+_caffeinate = None
+
+
 def keep_system_awake(enabled):
-    """Stop Windows from sleeping (which drops the tunnel) while hosting."""
-    if os.name != "nt" or os.environ.get("DK_KEEP_AWAKE", "1") == "0":
+    """Stop Windows or the Mac from sleeping (which drops the tunnel) while hosting."""
+    global _caffeinate
+    if os.environ.get("DK_KEEP_AWAKE", "1") == "0":
+        return
+    if IS_MAC:
+        # [2026.12.03.2] caffeinate -i: no idle sleep (the screen may still turn off),
+        # and -w ends it with this process even if the host crashes
+        try:
+            if enabled and not (_caffeinate and _caffeinate.poll() is None):
+                _caffeinate = subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())],
+                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif not enabled and _caffeinate:
+                if _caffeinate.poll() is None:
+                    _caffeinate.terminate()
+                _caffeinate = None
+        except Exception:
+            _caffeinate = None
+        return
+    if os.name != "nt":
         return
     try:
         # ES_CONTINUOUS | ES_SYSTEM_REQUIRED; the display may still turn off.
@@ -868,10 +915,48 @@ def select_mac_display():
     rect = core.CGDisplayBounds(display)
     left, top = round(rect.origin.x), round(rect.origin.y)
     right, bottom = round(rect.origin.x + rect.size.width), round(rect.origin.y + rect.size.height)
-    return {"adapter": 0, "output": MAC_SCREEN_INDEX, "name": f"Capture screen {MAC_SCREEN_INDEX}",
-            "identity": f"CoreGraphics display {display}", "bounds": (left, top, right, bottom),
-            "width": int(core.CGDisplayPixelsWide(display)),
-            "height": int(core.CGDisplayPixelsHigh(display))}
+    selected = {"adapter": 0, "output": MAC_SCREEN_INDEX, "name": f"Capture screen {MAC_SCREEN_INDEX}",
+                "identity": f"CoreGraphics display {display}", "bounds": (left, top, right, bottom),
+                "width": int(core.CGDisplayPixelsWide(display)),
+                "height": int(core.CGDisplayPixelsHigh(display))}
+    pixels = mac_display_pixels(core, display) or (selected["width"], selected["height"])
+    selected["pixelWidth"], selected["pixelHeight"] = pixels
+    cap = intel_mac_fps_cap(pixels)
+    if cap:
+        selected["fpsCap"] = cap
+        selected["intelNote"] = (f"Intel Mac: {cap} FPS for this {pixels[0]}x{pixels[1]} screen. For 60 FPS, set it to "
+                                 f"1920x1200 or smaller (or a BetterDisplay screen the receiver's size), or start with DK_FPS=60.")
+    return selected
+
+
+def mac_display_pixels(core, display):
+    """[2026.12.03.2] The screen's real pixels (what AVFoundation captures; twice the points on Retina)."""
+    try:
+        core.CGDisplayCopyDisplayMode.argtypes = [ctypes.c_uint32]
+        core.CGDisplayCopyDisplayMode.restype = ctypes.c_void_p
+        core.CGDisplayModeGetPixelWidth.argtypes = [ctypes.c_void_p]
+        core.CGDisplayModeGetPixelWidth.restype = ctypes.c_size_t
+        core.CGDisplayModeGetPixelHeight.argtypes = [ctypes.c_void_p]
+        core.CGDisplayModeGetPixelHeight.restype = ctypes.c_size_t
+        core.CGDisplayModeRelease.argtypes = [ctypes.c_void_p]
+        mode = core.CGDisplayCopyDisplayMode(display)
+        if not mode:
+            return None
+        try:
+            size = int(core.CGDisplayModeGetPixelWidth(mode)), int(core.CGDisplayModeGetPixelHeight(mode))
+        finally:
+            core.CGDisplayModeRelease(mode)
+        return size if all(size) else None
+    except Exception:
+        return None
+
+
+def intel_mac_fps_cap(pixels):
+    """[2026.12.03.2] The frame rate an Intel Mac keeps up with at this size (None: no limit)."""
+    if not IS_INTEL_MAC or FPS_CHOSEN or FPS <= INTEL_MAC_BIG_FPS:
+        return None
+    width, height = pixels
+    return INTEL_MAC_BIG_FPS if width * height > INTEL_MAC_60FPS_PIXELS else None
 
 
 class MouseInput(ctypes.Structure):
@@ -1508,7 +1593,9 @@ class SpeakerLoopbackTrack(MediaStreamTrack):
         self.error = None
         self.device = "starting"
         self.captured = 0
+        self.filled = 0
         self.last_capture = None
+        self.last_fill = None
         self.last_sent = None
         self.level = 0.0
         self.pending_audio = deque(maxlen=2)
@@ -1518,9 +1605,30 @@ class SpeakerLoopbackTrack(MediaStreamTrack):
     def status(self):
         if self.error:
             return self.error
-        if self.last_capture is None:
+        if self.last_capture is None and self.last_fill is None:
             return "starting"
-        return "streaming" if time.monotonic() - self.last_capture < 1 else "capture stalled"
+        now = time.monotonic()
+        if self.last_capture is not None and now - self.last_capture < 1:
+            return "streaming"
+        return "streaming (nothing playing)" if self.last_fill is not None and now - self.last_fill < 1 else "capture stalled"
+
+    # [2026.12.03.2] When nothing plays, WASAPI loopback hands over no sound at all, so
+    # the host sent (almost) no audio packets: the receiver's jitter buffer saw long
+    # gaps and bursts and grew to 0.3-1 s, a delay that stayed when sound came back.
+    # After SILENCE_AFTER s without sound, silent frames keep the stream going on the
+    # clock (Opus sends them in a few bytes), 2 frames behind it.
+    SILENCE_AFTER = 0.1
+
+    def fill_silence(self, capture_pts, wall_pts, silence):
+        """Silent frames up to 2 frames behind the clock (wall_pts); the new capture_pts."""
+        if wall_pts - capture_pts > self.RATE // 10:
+            capture_pts = wall_pts - 2 * self.SAMPLES  # (a stall: carry on from now)
+        while wall_pts - capture_pts > 2 * self.SAMPLES:
+            self.publish((capture_pts, silence))
+            capture_pts += self.SAMPLES
+            self.filled += 1
+            self.last_fill = time.monotonic()
+        return capture_pts
 
     def publish(self, data):
         # A bounded asyncio queue alone doesn't bound the callbacks queued
@@ -1597,6 +1705,8 @@ class SpeakerLoopbackTrack(MediaStreamTrack):
                     self.error = None
                     failures = 0
                     pending = np.empty((0, 2), dtype="float32")
+                    silence = bytes(self.SAMPLES * 4)  # (s16 stereo)
+                    last_sound = time.monotonic()
                     next_check = time.monotonic() + 2
                     while not self.stopping.is_set():
                         if device_id is not None and time.monotonic() >= next_check:
@@ -1609,11 +1719,16 @@ class SpeakerLoopbackTrack(MediaStreamTrack):
                         # additional fixed-size SoundCard backlog under host load.
                         samples = recorder.record(numframes=None)
                         if not len(samples):
+                            now = time.monotonic()
+                            if now - last_sound > self.SILENCE_AFTER:
+                                pending = pending[:0]  # (under one frame left of the last sound)
+                                self.level = 0.0
+                                capture_pts = self.fill_silence(capture_pts, round((now - clock_origin) * self.RATE), silence)
                             time.sleep(0.002)
                             continue
                         samples = np.nan_to_num(samples, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
                         now = time.monotonic()
-                        self.last_capture = now
+                        self.last_capture = last_sound = now
                         self.level = min(1.0, float(np.max(np.abs(samples))))
                         pending = np.concatenate((pending, samples), axis=0)
                         # Keep the audio clock advancing across discarded chunks.
@@ -1712,6 +1827,8 @@ def check_ffmpeg(exe):
         if IS_MAC:
             devices = subprocess.run([exe, "-hide_banner", "-devices"],
                                      capture_output=True, text=True, timeout=10)
+            encoder_options = subprocess.run([exe, "-hide_banner", "-h", "encoder=h264_videotoolbox"],
+                                             capture_output=True, text=True, timeout=10)
         else:
             filters = subprocess.run([exe, "-hide_banner", "-filters"],
                                      capture_output=True, text=True, timeout=10)
@@ -1723,6 +1840,8 @@ def check_ffmpeg(exe):
     if IS_MAC:
         if "avfoundation" not in devices.stdout + devices.stderr:
             raise RuntimeError("FFmpeg is missing AVFoundation screen capture. Install Homebrew FFmpeg.")
+        globals()["VT_PRIO_SPEED"] = bool(re.search(r"(?m)^\s+-prio_speed\s",
+                                                   encoder_options.stdout + encoder_options.stderr))
     else:
         filter_text = filters.stdout + filters.stderr
         missing = []
@@ -1749,6 +1868,9 @@ def check_ffmpeg(exe):
                           if ENCODER_PREFERENCE == "auto" else
                           [ENCODER_PREFERENCE] if ENCODER_PREFERENCE in available else [])
     if not ENCODER_CANDIDATES:
+        if IS_MAC:
+            raise RuntimeError("FFmpeg has no VideoToolbox H.264 encoder (h264_videotoolbox). Install Homebrew "
+                               "FFmpeg: brew install ffmpeg. (Intel Macs from before 2011 have no hardware H.264 encoder.)")
         raise RuntimeError("No requested H.264 hardware encoder is available in FFmpeg. "
                            "Install the full FFmpeg build or choose DK_ENCODER=auto.")
     return True
@@ -1766,9 +1888,11 @@ def bitrate_bits(value):
 
 
 def stream_fps(selected=None):
-    """This stream's frame rate: the receiver's choice, never above DK_FPS."""
+    """This stream's frame rate: the receiver's choice, never above DK_FPS (or an Intel Mac's limit)."""
     wanted = selected.get("fps") if isinstance(selected, dict) else None
-    return min(FPS, wanted) if isinstance(wanted, int) and wanted > 0 else FPS
+    cap = selected.get("fpsCap") if isinstance(selected, dict) else None
+    limit = min(FPS, cap) if isinstance(cap, int) and cap > 0 else FPS
+    return min(limit, wanted) if isinstance(wanted, int) and wanted > 0 else limit
 
 
 def receiver_fps(value):
@@ -1799,8 +1923,12 @@ def build_ffmpeg(selected, quality="sharp", bitrate_cap=None, fast=False):
     command = [exe, "-hide_banner", "-loglevel", "warning",
             "-fflags", "nobuffer", "-flags", "low_delay"]
     if IS_MAC:
-        command += ["-f", "avfoundation", "-framerate", str(fps),
-                    "-capture_cursor", "0", "-i", f'Capture screen {selected["output"]}:none']
+        command += ["-f", "avfoundation", "-framerate", str(fps), "-capture_cursor", "0"]
+        if IS_INTEL_MAC:
+            # [2026.12.03.2] NV12 straight from the capture (converted by macOS), so the
+            # CPU doesn't convert every frame (FFmpeg uses its default if it can't).
+            command += ["-pixel_format", "nv12"]
+        command += ["-i", f'Capture screen {selected["output"]}:none']
     elif selected["adapter"]:
         command += ["-init_hw_device", f'd3d11va=cap:{selected["adapter"]}',
                     "-filter_hw_device", "cap"]
@@ -1851,6 +1979,9 @@ def build_ffmpeg(selected, quality="sharp", bitrate_cap=None, fast=False):
         # AVFoundation captures native display pixels; VT converts to NV12 for H.264.
         # Keep the default quality priority while requesting realtime hardware encode.
         command += ["-pix_fmt", "nv12", "-allow_sw", "0", "-realtime", "1"]
+        if IS_INTEL_MAC and VT_PRIO_SPEED:
+            # [2026.12.03.2] speed over compression: Quick Sync's quality mode can't keep up
+            command += ["-prio_speed", "1"]
     command += [
             "-flush_packets", "1",
             "-f", "mpegts", "-mpegts_flags", "initial_discontinuity",
@@ -2139,15 +2270,23 @@ def install_keyframe_requests(sender, pipeline):
 
     aiortc ignores them for pre-encoded video, and FFmpeg can't be asked for a
     keyframe while it runs, so a new capture (which starts with one) is swapped
-    in. At most one a second, and not right after the stream starts."""
+    in. At most one a second, and not right after the stream starts.
+
+    [2026.12.03.2] Not the browser's PLIs while the receiver decodes on the GPU:
+    its frames never reach the browser's own decoder, which then asks for a
+    keyframe about twice a second ("no decodable frame"), and every answer was a
+    new capture: dips in the frame rate and a starved, blocky keyframe each time.
+    That receiver asks over the control channel instead, when it really lost a frame."""
     from aiortc.rtp import RtcpPsfbPacket
     original = sender._handle_rtcp_packet
-    state = {"next": time.monotonic() + 2.0, "task": None}
+    state = {"next": time.monotonic() + 2.0, "task": None, "rtcp": True, "ignored": 0}
+    pipeline.keyframe_swaps = 0
 
     async def keyframe():
         try:
             async with pipeline.swap:
                 await pipeline.replace(pipeline.rate.cap)
+            pipeline.keyframe_swaps += 1
             print("[video] Keyframe sent for the receiver (it lost part of the picture)")
         except Exception as exc:
             print("[video] Could not send a keyframe:", exc)
@@ -2162,13 +2301,46 @@ def install_keyframe_requests(sender, pipeline):
 
     async def handle(packet):
         if isinstance(packet, RtcpPsfbPacket) and packet.fmt in (1, 4):
-            request()
+            if state["rtcp"]:
+                request()
+            else:
+                state["ignored"] += 1
         await original(packet)
+
+    def browser_requests(on):
+        state["rtcp"] = bool(on)
 
     sender._handle_rtcp_packet = handle
     # [2026.12.03] the receiver's hardware decoder asks over the control channel
     # (its frames skip the browser's own decoder, which would send the PLI)
     pipeline.request_keyframe = request
+    pipeline.browser_keyframe_requests = browser_requests
+    pipeline.keyframe_state = state
+
+
+ICE_GATHER_SECONDS = float(os.environ.get("DK_ICE_GATHER_SECONDS", "1.5"))
+
+
+def shorten_ice_gathering(seconds=None):
+    """[2026.12.03.2] aioice waits up to 5 s for a STUN (and relay) reply on every
+    network adapter. An adapter without internet (a WSL or Hyper-V switch, a VPN
+    that's off) never answers, so every connection waited the full 5 s before the
+    host could answer. Replies take well under 100 ms (the Pi relay even less)."""
+    try:
+        from aioice import ice
+        original = ice.Connection.get_component_candidates
+    except Exception as exc:  # (a different aioice: keep its own waiting)
+        print("[ice] Could not shorten candidate gathering:", exc)
+        return
+    seconds = ICE_GATHER_SECONDS if seconds is None else seconds
+    if getattr(original, "dk_short", False) or seconds <= 0:
+        return
+
+    async def get_component_candidates(self, component, addresses, timeout=5):
+        return await original(self, component, addresses, timeout=min(timeout, seconds))
+
+    get_component_candidates.dk_short = True
+    ice.Connection.get_component_candidates = get_component_candidates
 
 
 def retain_retransmissions():
@@ -2272,6 +2444,15 @@ def _handle_control_message(channel, raw, track=None, selected=None, audio=None,
         if pipeline is not None and callable(getattr(pipeline, "request_keyframe", None)):
             pipeline.request_keyframe()
         return
+    if kind == "decoder":
+        # [2026.12.03.2] GPU decoder on the receiver: its browser's PLIs aren't real
+        # (see install_keyframe_requests); it sends "keyframe" when it needs one
+        if pipeline is not None and callable(getattr(pipeline, "browser_keyframe_requests", None)):
+            hardware = msg.get("hardware") is True
+            pipeline.browser_keyframe_requests(not hardware)
+            print("[video] Receiver decodes on its GPU: it asks for keyframes itself"
+                  if hardware else "[video] Receiver uses the browser's decoder")
+        return
     if kind == "fps":
         # [2026.12.02] The receiver can't keep up (or the user picked a rate).
         fps = receiver_fps(msg.get("fps"))
@@ -2310,6 +2491,8 @@ def _handle_control_message(channel, raw, track=None, selected=None, audio=None,
                 channel.send(json.dumps({"type": "frames", "f": stamps}, separators=(",", ":")))
             channel.send(json.dumps({"type": "host_info", "captureMode": CAPTURE_LABEL,
                                      "hostPlatform": "macOS" if IS_MAC else "Windows",
+                                     "hostChip": MAC_CHIP_LABEL,
+                                     "hostNote": selected.get("intelNote", "") if selected else "",
                                      "hostBuild": BUILD_VERSION,
                                      "fps": stream_fps(selected), "targetWidth": selected.get("width", WIDTH) if selected else WIDTH,
                                      "targetHeight": selected.get("height", HEIGHT) if selected else HEIGHT,
@@ -2337,6 +2520,9 @@ def _handle_control_message(channel, raw, track=None, selected=None, audio=None,
                                      "streamMode": "adaptive" if pipeline and pipeline.task is not None else "stable",
                                      "rateNote": pipeline.rate.reason if pipeline else "Fixed bitrate",
                                      "rateChanges": pipeline.restarts if pipeline else 0,
+                                     "keyframeSwaps": getattr(pipeline, "keyframe_swaps", 0) if pipeline else 0,
+                                     "browserPliIgnored": pipeline.keyframe_state["ignored"] if pipeline and getattr(pipeline, "keyframe_state", None) else 0,
+                                     "intraRefresh": bool(selected and selected.get("encoder") == "nvenc" and NVENC_INTRA_REFRESH),
                                      "inputAdmin": is_admin(), "mouseState": host_mouse_state(selected),
                                      "playoutMaxMs": playout.max_ms if playout and playout.extension_id else None,
                                      "videoProfile": "baseline",
@@ -2706,6 +2892,9 @@ async def offer(request):
 async def create_session(request, params, remote_offer, requested_resolution,
                          quality, network_mode, client_id, stream_mode="stable", playback="standard"):
     fast = playback == "fast"
+    # [2026.12.03.2] how long each part of the setup took (log and Diagnostics)
+    setup_started = time.monotonic()
+    setup_times = {}
     managed = request.app["managed_display"] if CAPTURE_DISPLAY == MANAGED_DISPLAY and not IS_MAC else None
 
     def release_if_idle():
@@ -2749,15 +2938,25 @@ async def create_session(request, params, remote_offer, requested_resolution,
         return web.json_response({"error": str(exc)}, status=503)
     print(f'[capture] {selected["name"]} ({selected["identity"]}) '
           f'=> {"AVFoundation screen" if IS_MAC else "DXGI adapter/output"} {selected["output"]}')
+    setup_times["display"] = time.monotonic() - setup_started
 
-    ice_servers, via_pi = await asyncio.to_thread(host_ice_servers)
+    # [2026.12.03.2] FFmpeg starts while the relay servers are chosen (they don't depend on each other)
+    capture_started = time.monotonic()
+    opening = asyncio.create_task(CapturePipeline.open(selected, quality, stream_mode, fast))
+    try:
+        ice_servers, via_pi = await asyncio.to_thread(host_ice_servers)
+    except Exception as exc:
+        print("[turn] Could not choose the relay servers:", exc)
+        ice_servers, via_pi = [RTCIceServer(urls="stun:stun.cloudflare.com:3478")], False
     if via_pi:
         print("[turn] The Pi relay is ready for this stream if a direct link fails.")
+    shorten_ice_gathering()
     pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=ice_servers))
     pcs.add(pc)
     session_id = secrets.token_hex(8)
     try:
-        pipeline = await CapturePipeline.open(selected, quality, stream_mode, fast)
+        pipeline = await opening
+        setup_times["capture"] = time.monotonic() - capture_started
         live_track = pipeline.track
         sender = pc.addTrack(live_track)
         live_track.sender = sender  # (end-to-end latency: its RTP timestamps)
@@ -2814,6 +3013,8 @@ async def create_session(request, params, remote_offer, requested_resolution,
                 video = video_settings(quality, pipeline.rate.cap, stream_fps(selected))
                 channel.send(json.dumps({"type": "host_info", "captureMode": CAPTURE_LABEL,
                                          "hostPlatform": "macOS" if IS_MAC else "Windows",
+                                         "hostChip": MAC_CHIP_LABEL,
+                                         "hostNote": selected.get("intelNote", "") if selected else "",
                                          "hostBuild": BUILD_VERSION,
                                          "fps": stream_fps(selected), "targetWidth": selected["width"], "targetHeight": selected["height"],
                                          "resolutionNote": selected.get("resolutionNote", ""),
@@ -2839,7 +3040,9 @@ async def create_session(request, params, remote_offer, requested_resolution,
                                          "videoProfile": "baseline",
                                          "rateMode": EFFECTIVE_RATE_MODE, "maxrate": video["maxrate"],
                                          "streamMode": "adaptive" if pipeline.task is not None else "stable",
-                                         "rateNote": pipeline.rate.reason, "rateChanges": pipeline.restarts}))
+                                         "rateNote": pipeline.rate.reason, "rateChanges": pipeline.restarts,
+                                         "keyframeSwaps": pipeline.keyframe_swaps,
+                                         "intraRefresh": selected.get("encoder") == "nvenc" and NVENC_INTRA_REFRESH}))
         @channel.on("message")
         def on_message(message):
             if isinstance(message, str):
@@ -3009,11 +3212,18 @@ async def create_session(request, params, remote_offer, requested_resolution,
 
     await pc.setRemoteDescription(remote_offer)
     answer = await pc.createAnswer()
-    await pc.setLocalDescription(answer)
+    gather_started = time.monotonic()
+    await pc.setLocalDescription(answer)  # (gathers this PC's network candidates)
+    setup_times["network"] = time.monotonic() - gather_started
+    setup_times["total"] = time.monotonic() - setup_started
+    setup_ms = {key: round(value * 1000) for key, value in setup_times.items()}
+    print(f"[setup] Answered in {setup_times['total']:.1f} s: display {setup_times['display']:.1f} s, "
+          f"capture {setup_times.get('capture', 0):.1f} s, network candidates {setup_times['network']:.1f} s")
     return web.json_response({"sdp": pc.localDescription.sdp,
                               "type": pc.localDescription.type,
                               "hostBuild": BUILD_VERSION,
-                              "sessionId": session_id})
+                              "sessionId": session_id,
+                              "setupMs": setup_ms})
 
 
 async def on_shutdown(_app):
@@ -3606,6 +3816,12 @@ def main():
     print("============================================================")
     print(f" Signaling server : http://{BIND_HOST}:{PORT}")
     print(f" Capture          : {'AVFoundation' if IS_MAC else 'DXGI Desktop Duplication'} / {FPS} FPS")
+    if IS_INTEL_MAC:
+        print(f" Intel Mac        : NV12 capture{', VideoToolbox speed priority' if VT_PRIO_SPEED else ''}"
+              f"{'' if FPS_CHOSEN else f', {INTEL_MAC_BIG_FPS} FPS above {INTEL_MAC_60FPS_PIXELS} pixels (DK_FPS=60 to override)'}")
+    elif MAC_CHIP == "rosetta":
+        print(" Warning          : this Python is Intel (Rosetta) on an Apple silicon Mac. Rerun setup_mac.sh")
+        print("                    with the Apple silicon Homebrew (/opt/homebrew) for the full speed.")
     print(f" Display          : {f'Mac screen {MAC_SCREEN_INDEX}' if IS_MAC else 'Windows primary display' if CAPTURE_DISPLAY == 'primary' else 'auto MttVDD virtual monitor' if CAPTURE_DISPLAY == 'virtual' else 'MTT on while streaming, physical monitors restored after (display manager)' if CAPTURE_DISPLAY == MANAGED_DISPLAY else f'manual DXGI adapter={DISPLAY_ADAPTER_INDEX} output={DISPLAY_OUTPUT_INDEX}'}")
     print(f" Target           : native host pixels @ {FPS} FPS; receiver fits mismatches")
     print(f" Frame path       : {'native pixels to VideoToolbox' if IS_MAC else 'D3D11 direct (no scaler)' if CAPTURE_MODE == 'direct' else 'CPU pixel-format conversion (no scaler)'}")

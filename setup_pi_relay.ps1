@@ -52,11 +52,20 @@ Write-Host "Pi: $piIp   This PC: $localIp"
 
 $raw = 'https://raw.githubusercontent.com/ActuallyDigitsofpi314159/browser-remote-desktop-control/main'
 
+# What to say when a step on the Pi fails: which step, its exit code, and what to do.
+# (ssh itself exits with 255 when it can't log in or loses the connection.)
+function Get-PiFailure([string]$step, [int]$code) {
+    if ($code -eq 255) {
+        return "$step stopped: SSH could not reach or log in to $Pi (exit code 255). Check the Pi is on and the password, then run this again."
+    }
+    return "$step stopped with exit code $code. The red x line above says which command failed. Fix that and run this again: the steps that already worked are kept."
+}
+
 function Install-InternetBackup {
     $port = 3128
     Write-Host 'Setting up the internet backup (a proxy on the Pi only this PC may use)...'
     ssh -t $Pi "curl -fsSL $raw/setup_pi_internet.sh | DK_PC_IP=$localIp DK_PROXY_PORT=$port bash"
-    if ($LASTEXITCODE -ne 0) { throw 'The internet backup setup on the Pi failed; see the messages above.' }
+    if ($LASTEXITCODE -ne 0) { throw (Get-PiFailure 'The internet backup setup on the Pi' $LASTEXITCODE) }
     $config = @{ proxy = "${piIp}:$port" } | ConvertTo-Json -Compress
     Set-Content -Path (Join-Path $PSScriptRoot 'pi_internet.json') -Value $config -Encoding ascii
 
@@ -90,7 +99,7 @@ $options = "DK_REMOTE_HOSTNAME=$Hostname DK_RELAY_TARGET=$localIp DK_QUIET=1"
 if ($Overwrite) { $options += ' DK_REMOTE_OVERWRITE=1' }
 Write-Host 'Setting up the tunnel and the backup connector on the Pi...'
 ssh -t $Pi "curl -fsSL $script | $options bash"
-if ($LASTEXITCODE -ne 0) { throw 'The Pi setup failed; see the messages above.' }
+if ($LASTEXITCODE -ne 0) { throw (Get-PiFailure 'The tunnel setup on the Pi' $LASTEXITCODE) }
 
 Write-Host 'Copying the tunnel token to this PC...'
 $token = ((ssh $Pi 'cloudflared tunnel token dk-remote') -join '') -replace '\s', ''
@@ -108,7 +117,7 @@ if (-not $NoMediaRelay) {
     Write-Host 'Setting up the video relay on the Pi...'
     $turnScript = "$raw/setup_pi_turn.sh"
     ssh -t $Pi "curl -fsSL $turnScript | bash"
-    if ($LASTEXITCODE -ne 0) { throw 'The video relay setup on the Pi failed; see the messages above.' }
+    if ($LASTEXITCODE -ne 0) { throw (Get-PiFailure 'The video relay setup on the Pi' $LASTEXITCODE) }
     $secret = ((ssh $Pi 'cat ~/.dk-remote-turn-secret') -join '') -replace '\s', ''
     if ($LASTEXITCODE -ne 0 -or $secret -notmatch '^[0-9a-f]{32,128}$') { throw 'Could not read the relay secret from the Pi.' }
     $turnFile = Join-Path $PSScriptRoot 'remote_turn.json'
