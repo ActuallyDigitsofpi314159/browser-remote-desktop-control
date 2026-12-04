@@ -152,6 +152,23 @@ class Pulsing(unittest.TestCase):
         rate.observe({"lossFraction": .05, "rttMs": 20}, now=107)
         self.assertLess(rate.suggested(now=107.5), rate.cap)
 
+    def test_adaptive_starts_full_and_climbs_back_after_congestion(self):
+        """[2026.12.03.3] It used to start at 8 Mbps and hardly ever came back up."""
+        rate = rh.VideoRateController("sharp")
+        self.assertEqual(rate.cap, rate.maximum)
+        rate.cap = rate.maximum * .5  # (after congestion)
+        rate.last_change = 0
+        rate.observe({"lossFraction": 0, "rttMs": 20}, now=10)
+        self.assertEqual(rate.suggested(now=30), rate.cap, "not before 30 clear seconds")
+        self.assertAlmostEqual(rate.suggested(now=41), round(rate.maximum * .5 * 1.25), delta=1)
+        # congestion right after a raise: the next try waits twice as long
+        rate.cap, rate.last_raise, rate.last_change = rate.maximum * .6, 100, 100
+        rate.observe({"lossFraction": .05, "rttMs": 20}, now=110)
+        self.assertEqual(rate.raise_wait, 60)
+        rate.observe({"lossFraction": 0, "rttMs": 20}, now=120)
+        self.assertEqual(rate.suggested(now=165), rate.cap)
+        self.assertGreater(rate.suggested(now=181), rate.cap)
+
     def test_keyframe_requests_swap_in_a_fresh_capture_at_most_once_a_second(self):
         class Psfb:
             def __init__(self, fmt):
@@ -514,6 +531,42 @@ class SilentSpeakers(unittest.TestCase):
         self.assertEqual(track.fill_silence(3 * n, 500 * n, silence), 498 * n)
         self.assertEqual(sent, [])
         self.assertEqual(track.filled, 3)
+
+
+class OneWindow(unittest.TestCase):
+    """[2026.12.03.3] The log in the host window, the internet line and Update."""
+
+    def test_log_keeps_whole_lines_with_a_time(self):
+        log = rh.HostLog()
+        log.add("[video] one\n[video] tw")
+        lines, seen = log.since(0)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].endswith("[video] one"))
+        log.add("o\n\n")
+        lines, seen2 = log.since(seen)
+        self.assertEqual([line[9:] for line in lines], ["[video] two", ""])
+        self.assertEqual(log.since(seen2), ([], seen2))
+
+    def test_internet_line(self):
+        saved, rh.IS_MAC = rh.IS_MAC, False  # (a Windows host's line)
+        self.addCleanup(setattr, rh, "IS_MAC", saved)
+        folder = Path(tempfile.mkdtemp())
+        config, state = folder / "pi_internet.json", folder / "internet.json"
+        line = lambda: rh.internet_route_text(now=1000, state_path=state, config_path=config)
+        self.assertIn("no backup", line())
+        config.write_text("{}")
+        self.assertIn("isn't running", line())
+        state.write_text(json.dumps({"direct": "up", "viaPi": False, "at": 995}))
+        self.assertIn("direct", line())
+        self.assertIn("standby", line())
+        state.write_text(json.dumps({"direct": "down", "why": "new connections fail", "viaPi": True, "at": 995}))
+        self.assertIn("THROUGH THE PI", line())
+        state.write_text(json.dumps({"direct": "down", "viaPi": True, "at": 900}))
+        self.assertIn("isn't running", line(), "an old state file isn't trusted")
+
+    def test_restart_command_waits_for_the_port(self):
+        command = rh.restart_command(["--x", "--wait-for-host"], executable="python3")
+        self.assertEqual(command[1:], [str(Path(rh.__file__).resolve()), "--x", "--wait-for-host"])
 
 
 class HostSkipsStun(unittest.TestCase):

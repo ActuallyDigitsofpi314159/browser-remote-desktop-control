@@ -41,6 +41,10 @@ In **System Settings → Privacy & Security**, allow [Screen & System Audio Reco
 
 The host window shows a **Connection blob**. Treat it like a password: it contains the host's address and access code.
 
+**One window:** the host's log is on the right of the host window (**Copy log** copies it for a bug report; it is also kept in `%LOCALAPPDATA%\DKRemote\host.log`, or `~/Library/Logs/DKRemote/host.log` on a Mac). On Windows, `start_windows.ps1` starts the host without a console window (`$env:DK_CONSOLE='1'` brings the console back). Under the display, the **Internet** line says whether this PC's internet goes direct or **through the Pi** (the internet backup from `setup_pi_relay.ps1`).
+
+**Updating:** press **Update** in the host window. It runs `git pull`, installs new Python packages if `requirements.txt` changed, and starts the host again by itself. A receiver on a fixed address (named tunnel) reconnects on its own; with a quick tunnel, copy the new blob. The button also says when GitHub has a newer version (it checks every 30 minutes).
+
 ### 2. Connect
 
 1. Open `remote_client_low_latency.html` on the receiving device, or open the host's address in a browser (the host serves the page itself).
@@ -204,7 +208,7 @@ DK Remote keeps every stage short:
 
 **Picture:** the default is 14 Mbps, with peaks of 20 Mbps. With room on your network, raise it before starting the host, for example `$env:DK_BITRATE='30M'; $env:DK_MAXRATE='40M'` in PowerShell or `DK_BITRATE=30M DK_MAXRATE=40M ./start_mac.command` on a Mac.
 
-**Quality vs. bandwidth:** **Stable quality** keeps the bitrate, and **Adaptive bandwidth** lowers it when the network can't keep up. Each change restarts the encoder, which shows as a brief softening, so adaptive changes only for congestion that lasts several seconds, and at most every 20 seconds. Use stable unless the network really can't carry the stream. **Sharp** in the host window gives the cleanest text.
+**Quality vs. bandwidth:** **Stable quality** keeps the bitrate, and **Adaptive bandwidth** lowers it when the network can't keep up. Both start at the full bitrate (adaptive used to start at 8 Mbps peak, which looked blocky from the first second). Each change restarts the encoder, which shows as a brief softening, so adaptive lowers it only for congestion that lasts several seconds, at most every 20 seconds, and raises it again by a quarter after 30 clear seconds (waiting longer each time a raise brings the congestion back). Use stable unless the network really can't carry the stream. **Sharp** in the host window gives the cleanest text.
 
 **Keyframes:** a keyframe is a complete picture, and in the small burst budget used for low latency each one makes the picture soften for a moment. So there are no routine keyframes: NVIDIA GPUs refresh the picture gradually (intra-refresh), and other encoders send one every 10 seconds. When the receiver loses part of the picture, it asks for a keyframe and gets one within about half a second. **Diagnostics → Capture / encoder** shows `intra-refresh` when it is on, and how many keyframe captures were made (each is a new capture: a few a session is normal, one every second or two is not).
 

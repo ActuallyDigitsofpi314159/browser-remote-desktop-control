@@ -38,7 +38,7 @@ except ImportError:  # Older checkouts without the display manager.
 HOST = "127.0.0.1"
 BIND_HOST = os.environ.get("DK_BIND_HOST", HOST)
 PORT = 8765
-BUILD_VERSION = "2026.12.03.2"
+BUILD_VERSION = "2026.12.03.3"
 IS_MAC = sys.platform == "darwin"
 
 
@@ -2000,8 +2000,13 @@ class VideoRateController:
     def __init__(self, quality):
         settings = video_settings(quality)
         self.maximum = bitrate_bits(settings["maxrate"] if EFFECTIVE_RATE_MODE == "vbr" else settings["bitrate"])
-        self.cap = min(self.maximum, 8000000 if quality == "sharp" else 6000000)
+        # [2026.12.03.3] Adaptive starts at the full budget, like Stable, and only goes
+        # down for congestion that lasts. It used to start at 8 Mbps peak (blocky text
+        # from the first second) and hardly ever came back up.
+        self.cap = self.maximum
         self.initial_cap = self.cap
+        self.last_raise = None  # (when the budget last went up)
+        self.raise_wait = 30  # (clear seconds before trying more; longer after a failed try)
         self.remb = None
         self.remb_time = 0
         self.baseline_rtt = None
@@ -2028,6 +2033,9 @@ class VideoRateController:
         if loss >= .02 or queued:
             if self.congested_since is None:
                 self.congested_since = now
+                # congestion soon after a raise: that was too much; wait longer next time
+                if self.last_raise is not None and now - self.last_raise < 30:
+                    self.raise_wait = min(240, self.raise_wait * 2)
             self.congested_until = now + 4
             self.clean_since = None
             self.reason = "Reducing bitrate for packet loss" if loss >= .02 else "Reducing bitrate for network queueing"
@@ -2057,9 +2065,11 @@ class VideoRateController:
             desired = min(desired, self.cap * .8)
             if fresh_remb:
                 desired = min(desired, self.remb * .85)
-        elif (fresh_remb and self.clean_since is not None and now - self.clean_since > 45
-              and now - self.last_change > 45 and self.remb > self.cap * 1.5):
-            desired = min(self.initial_cap, self.cap * 1.1, self.remb * .85)
+        elif (self.cap < self.maximum and self.clean_since is not None
+              and now - self.clean_since > self.raise_wait and now - self.last_change > self.raise_wait):
+            # [2026.12.03.3] back up a step after a clear spell (not only when the browser's
+            # estimate, which follows what is sent, shows room: it rarely did)
+            desired = min(self.maximum, self.cap * 1.25)
             self.reason = "Recovering picture quality on a clear connection"
         return round(max(min(1500000, self.maximum), min(self.maximum, desired)))
 
@@ -2194,12 +2204,7 @@ class CapturePipeline:
 
     @classmethod
     async def open(cls, selected, quality, stream_mode="stable", fast=False):
-        rate = VideoRateController(quality)
-        if stream_mode == "stable":
-            # Stable mode uses the full configured encoder budget. The 8 Mbps
-            # initial cap is reserved for adaptive streams that may tune it.
-            rate.cap = rate.maximum
-            rate.initial_cap = rate.maximum
+        rate = VideoRateController(quality)  # (both modes start at the full budget)
         errors = []
         for encoder in ENCODER_CANDIDATES:
             candidate = dict(selected, encoder=encoder)
@@ -2223,6 +2228,8 @@ class CapturePipeline:
             try:
                 async with self.swap:
                     await self.replace(cap)
+                if cap > self.rate.cap:
+                    self.rate.last_raise = time.monotonic()
                 self.rate.cap = cap
                 self.rate.last_change = time.monotonic()
                 self.rate.quiet_until = time.monotonic() + 5
@@ -3320,16 +3327,178 @@ def tunnel_retry_delay(restarts):
     return min(30, 2 ** max(1, min(restarts, 5)))
 
 
+class HostLog:
+    """[2026.12.03.3] Everything the host prints: shown in the host window's log panel
+    (one app instead of a console and a window), kept in host.log, and still written
+    to a console when there is one."""
+
+    MAX_LINES = 3000
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.lines = deque(maxlen=self.MAX_LINES)
+        self.count = 0
+        self.partial = ""
+        self.file = None
+        self.path = None
+
+    def install(self):
+        folder = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ("Library/Logs" if IS_MAC else ".")) / "DKRemote"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            self.path = folder / "host.log"
+            if self.path.exists() and self.path.stat().st_size > 2_000_000:
+                self.path.replace(folder / "host.old.log")
+            self.file = open(self.path, "a", encoding="utf-8", buffering=1)
+        except OSError:
+            self.file = None
+        sys.stdout = _LogStream(self, sys.stdout)
+        sys.stderr = _LogStream(self, sys.stderr)
+
+    def add(self, text):
+        with self.lock:
+            self.partial += text
+            while "\n" in self.partial:
+                line, self.partial = self.partial.split("\n", 1)
+                line = line.rstrip("\r")
+                stamped = time.strftime("%H:%M:%S ") + line if line.strip() else ""
+                self.lines.append(stamped)
+                self.count += 1
+                if self.file:
+                    try:
+                        self.file.write(stamped + "\n")
+                    except (OSError, ValueError):
+                        self.file = None
+
+    def since(self, seen):
+        """The lines after the first `seen` ones, and the new count."""
+        with self.lock:
+            new = min(self.count - seen, len(self.lines))
+            return (list(self.lines)[-new:] if new > 0 else []), self.count
+
+    def text(self):
+        with self.lock:
+            return "\n".join(self.lines)
+
+
+class _LogStream:
+    def __init__(self, log, original):
+        self.log, self.original = log, original
+
+    def write(self, text):
+        if self.original is not None:
+            try:
+                self.original.write(text)
+            except Exception:
+                pass
+        self.log.add(str(text))
+        return len(text)
+
+    def flush(self):
+        if self.original is not None:
+            try:
+                self.original.flush()
+            except Exception:
+                pass
+
+    def isatty(self):
+        return False
+
+    @property
+    def encoding(self):
+        return "utf-8"
+
+
+HOST_LOG = HostLog()
+
+
+def internet_route_text(now=None, state_path=None, config_path=None):
+    """[2026.12.03.3] For the host window: is this PC's internet going through the Pi?"""
+    if IS_MAC:
+        return ""
+    config_path = config_path or (BASE / "pi_internet.json")
+    if not Path(config_path).exists():
+        return "Internet: direct (no backup through the Pi; setup_pi_relay.ps1 sets one up)"
+    state_path = state_path or Path(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")) / "DKRemote" / "internet.json"
+    try:
+        data = json.loads(Path(state_path).read_text(encoding="utf-8"))
+        fresh = (now or time.time()) - float(data.get("at", 0)) < 30
+    except (OSError, ValueError, TypeError, AttributeError):
+        data, fresh = {}, False
+    if not fresh:
+        return ("Internet: direct. The Pi backup watcher isn't running (it starts at sign-in; "
+                "or run: .venv\\Scripts\\python.exe pi_internet.py watch)")
+    if data.get("viaPi"):
+        return f"Internet: THROUGH THE PI (backup). This PC's own connection: {data.get('why') or 'down'}."
+    if data.get("direct") == "up":
+        return "Internet: direct  \u2022  backup through the Pi on standby"
+    return f"Internet: this PC's connection is down ({data.get('why') or 'no connections'}), and the Pi isn't answering either"
+
+
+def git_exe():
+    exe = shutil.which("git")
+    if not exe and os.name == "nt":
+        for folder in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"), os.environ.get("LOCALAPPDATA")):
+            if folder:
+                for candidate in (Path(folder) / "Git" / "cmd" / "git.exe", Path(folder) / "Programs" / "Git" / "cmd" / "git.exe"):
+                    if candidate.is_file():
+                        return str(candidate)
+    return exe
+
+
+def run_git(*args, timeout=60):
+    exe = git_exe()
+    if not exe:
+        raise RuntimeError("git was not found (install Git, or update with git pull in this folder)")
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    result = subprocess.run([exe, *args], cwd=BASE, capture_output=True, text=True, timeout=timeout, creationflags=flags)
+    if result.returncode != 0:
+        raise RuntimeError((result.stderr or result.stdout or f"git {args[0]} failed").strip().splitlines()[-1][:300])
+    return result.stdout.strip()
+
+
+def updates_waiting():
+    """New commits on GitHub that this copy doesn't have (after a fetch)."""
+    run_git("fetch", "--quiet")
+    return int(run_git("rev-list", "--count", "HEAD..@{u}") or 0)
+
+
+def pull_update():
+    """git pull; the files it changed (empty: already up to date)."""
+    before = run_git("rev-parse", "HEAD")
+    run_git("pull", "--ff-only", timeout=180)
+    after = run_git("rev-parse", "HEAD")
+    if before == after:
+        return []
+    return [name for name in run_git("diff", "--name-only", before, after).splitlines() if name]
+
+
+def restart_command(argv=None, executable=None):
+    """The command that starts this host again (it waits for this one's port)."""
+    executable = executable or sys.executable
+    if os.name == "nt" and executable.lower().endswith("python.exe"):
+        windowed = executable[:-len("python.exe")] + "pythonw.exe"
+        if os.path.exists(windowed):
+            executable = windowed  # (the log is in the window now)
+    args = [a for a in (sys.argv[1:] if argv is None else argv) if a != "--wait-for-host"]
+    return [executable, str(Path(__file__).resolve()), *args, "--wait-for-host"]
+
+
 def desktop_gui():
     import tkinter as tk
     from tkinter import ttk
 
     global QUALITY_MODE, AUDIO_ENABLED
-    root = tk.Tk()
-    root.title("DK Remote — " + ("macOS" if IS_MAC else "Windows") + " host")
-    root.geometry("560x680" if IS_MAC else "560x670")
-    root.minsize(500, 620)
-    root.configure(padx=20, pady=16)
+    app = tk.Tk()
+    app.title("DK Remote — " + ("macOS" if IS_MAC else "Windows") + " host")
+    # [2026.12.03.3] one window: the controls on the left, the host's log on the right
+    app.geometry("1080x720")
+    app.minsize(900, 640)
+    app.configure(padx=18, pady=14)
+    root = ttk.Frame(app, width=520)  # (the controls)
+    root.pack(side="left", fill="y")
+    log_side = ttk.Frame(app)
+    log_side.pack(side="left", fill="both", expand=True, padx=(18, 0))
     events = queue.Queue()
     worker = None
     server_loop = None
@@ -3343,12 +3512,16 @@ def desktop_gui():
                           "Starting host and tunnel…")
     display = tk.StringVar(value="Checking display…")
     url = tk.StringVar(value="Waiting for tunnel…")
+    internet = tk.StringVar(value=internet_route_text())
 
     ttk.Label(root, text="DK Remote", font=("Segoe UI", 22, "bold")).pack(anchor="w")
     ttk.Label(root, text=("Matching the receiver's pixels gives the sharpest picture; other Mac display sizes work."
                           if IS_MAC else "The saved display starts automatically. Stop host to change it; Virtual is optional.")).pack(anchor="w", pady=(0, 14))
     ttk.Label(root, textvariable=status, wraplength=490).pack(anchor="w", pady=(0, 10))
-    ttk.Label(root, textvariable=display, wraplength=490).pack(anchor="w", pady=(0, 12))
+    ttk.Label(root, textvariable=display, wraplength=490).pack(anchor="w", pady=(0, 6))
+    if not IS_MAC:
+        internet_label = ttk.Label(root, textvariable=internet, wraplength=490)
+        internet_label.pack(anchor="w", pady=(0, 12))
     elevated = is_admin()
     permission_text = ("Input: grant Terminal/Python Accessibility in macOS Privacy & Security" if IS_MAC else
                        "Input: administrator — Task Manager and elevated games supported" if elevated else
@@ -3692,6 +3865,106 @@ def desktop_gui():
     start_button.pack(fill="x", pady=(0, 10))
     ttk.Button(root, text="Refresh display status", command=check_display).pack(fill="x")
 
+    # [2026.12.03.3] Update: git pull, then the host starts again by itself (receivers
+    # on a named tunnel reconnect on their own; a quick tunnel gets a new blob).
+    update_state = {"busy": False, "waiting": 0}
+
+    def update_worker():
+        try:
+            changed = pull_update()
+            if changed and "requirements.txt" in changed:
+                print("[update] requirements.txt changed: installing the Python packages…")
+                flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                pip = subprocess.run([sys.executable.replace("pythonw.exe", "python.exe"), "-m", "pip", "install", "-r",
+                                      str(BASE / "requirements.txt")], cwd=BASE, capture_output=True, text=True,
+                                     timeout=900, creationflags=flags)
+                if pip.returncode != 0:
+                    raise RuntimeError("pip install failed: " + (pip.stderr or pip.stdout).strip()[-300:])
+            events.put(("update", ("done", changed)))
+        except Exception as exc:
+            events.put(("update", ("error", str(exc))))
+
+    def update_now():
+        if update_state["busy"]:
+            return
+        update_state["busy"] = True
+        update_button.configure(state="disabled", text="Updating…")
+        print("[update] Getting the newest version (git pull)…")
+        threading.Thread(target=update_worker, name="DK update", daemon=True).start()
+
+    def check_updates():
+        def work():
+            try:
+                events.put(("update", ("waiting", updates_waiting())))
+            except Exception as exc:
+                print("[update] Couldn't check for updates:", exc)
+        if not update_state["busy"] and not closing:
+            threading.Thread(target=work, name="DK update check", daemon=True).start()
+            root.after(30 * 60 * 1000, check_updates)
+
+    def restart_host():
+        try:
+            command = restart_command()
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" and command[0].lower().endswith("python.exe") else 0
+            subprocess.Popen(command, cwd=BASE, creationflags=flags, close_fds=True)
+        except Exception as exc:
+            status.set("Updated, but the host couldn't start again by itself: " + str(exc) + " Restart DK Remote.")
+            update_button.configure(state="normal", text="Update")
+            update_state["busy"] = False
+            return
+        close()
+
+    update_button = ttk.Button(root, text="Update", command=update_now)
+    update_button.pack(fill="x", pady=(10, 0))
+    root.after(15000, check_updates)
+
+    ttk.Label(log_side, text="Host log", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+    log_frame = ttk.Frame(log_side)
+    log_frame.pack(fill="both", expand=True, pady=(4, 8))
+    log_box = tk.Text(log_frame, wrap="word", font=("Menlo" if IS_MAC else "Consolas", 9), bg="#0d1017", fg="#d6dbe6",
+                      insertbackground="#d6dbe6", relief="flat", padx=8, pady=6, state="disabled", width=60)
+    log_scroll = ttk.Scrollbar(log_frame, command=log_box.yview)
+    log_box.configure(yscrollcommand=log_scroll.set)
+    log_scroll.pack(side="right", fill="y")
+    log_box.pack(side="left", fill="both", expand=True)
+    log_box.tag_configure("warn", foreground="#ff9b8f")
+    log_box.tag_configure("good", foreground="#8fe3a8")
+    log_box.tag_configure("dim", foreground="#7d8597")
+    log_state = {"seen": 0}
+    warn_words = re.compile(r"(?i)\b(error|failed|fails|could not|couldn't|cannot|warning|unavailable|not answering|down)\b")
+    good_words = re.compile(r"(?i)(\bready\b|answered in|registered tunnel connection|connected\b)")
+
+    def pump_log():
+        lines, log_state["seen"] = HOST_LOG.since(log_state["seen"])
+        if not lines:
+            return
+        at_end = log_box.yview()[1] > 0.98
+        log_box.configure(state="normal")
+        for line in lines[-500:]:
+            tag = "warn" if warn_words.search(line) else "good" if good_words.search(line) else ("dim" if line.startswith(tuple("0123456789")) and "[ffmpeg]" in line else "")
+            log_box.insert("end", line + "\n", tag or ())
+        extra = int(log_box.index("end-1c").split(".")[0]) - HostLog.MAX_LINES
+        if extra > 0:
+            log_box.delete("1.0", f"{extra + 1}.0")
+        log_box.configure(state="disabled")
+        if at_end:
+            log_box.see("end")
+
+    log_buttons = ttk.Frame(log_side)
+    log_buttons.pack(fill="x")
+    ttk.Button(log_buttons, text="Copy log", command=lambda: copy(HOST_LOG.text())).pack(side="left", padx=(0, 8))
+
+    def open_log_file():
+        if HOST_LOG.path:
+            try:
+                if os.name == "nt":
+                    os.startfile(str(HOST_LOG.path))
+                else:
+                    subprocess.Popen(["open", str(HOST_LOG.path)])
+            except Exception as exc:
+                print("[log] Couldn't open", HOST_LOG.path, exc)
+    ttk.Button(log_buttons, text="Open log file", command=open_log_file).pack(side="left")
+
     def poll():
         nonlocal running
         while True:
@@ -3723,6 +3996,35 @@ def desktop_gui():
             elif kind == "away" and not IS_MAC:
                 away_text.set("Away mode is ON: monitors stay off. Click to turn off" if value else
                               "Away mode is off. Click to keep the monitors off")
+            elif kind == "update":
+                what, detail = value
+                if what == "waiting":
+                    update_state["waiting"] = detail
+                    if detail and not update_state["busy"]:
+                        update_button.configure(text=f"Update available ({detail} new change{'s' if detail != 1 else ''}) — install")
+                        print(f"[update] {detail} new change{'s' if detail != 1 else ''} on GitHub. Press Update to install.")
+                elif what == "error":
+                    update_state["busy"] = False
+                    update_button.configure(state="normal", text="Update")
+                    print("[update] Update failed:", detail)
+                    status.set("Update failed: " + detail)
+                elif not detail:
+                    update_state["busy"] = False
+                    update_button.configure(state="normal", text="Update")
+                    print("[update] Already up to date.")
+                    status.set("DK Remote is up to date.")
+                else:
+                    print("[update] Updated:", ", ".join(detail))
+                    host_files = [f for f in detail if f.endswith((".py", ".html", "requirements.txt"))
+                                  and f not in ("pi_internet.py",) and not f.startswith("tests/")]
+                    if host_files:
+                        status.set("Updated. The host starts again in a moment; receivers reconnect by themselves.")
+                        print("[update] Starting the updated host…")
+                        root.after(1500, restart_host)
+                    else:
+                        update_state["busy"] = False
+                        update_button.configure(state="normal", text="Update")
+                        status.set("Updated (" + ", ".join(detail)[:120] + "). The host didn't need to restart.")
             elif kind == "away_error" and not IS_MAC:
                 away_text.set("Away mode: unavailable (" + value[:60] + ")")
                 print("[display] Away mode:", value)
@@ -3739,6 +4041,7 @@ def desktop_gui():
                     audio_box.configure(state="normal")
                 if not closing and status.get() == "Stopping…":
                     status.set("Host stopped.")
+        pump_log()
         if not closing:
             root.after(150, poll)
 
@@ -3750,23 +4053,25 @@ def desktop_gui():
             if worker and worker.is_alive():
                 root.after(100, finish)
             else:
-                root.destroy()
+                app.destroy()
         root.after(100, finish)
 
-    root.protocol("WM_DELETE_WINDOW", close)
+    app.protocol("WM_DELETE_WINDOW", close)
     def refresh_display():
         if not closing:
             check_display()
+            internet.set(internet_route_text())
             root.after(2500, refresh_display)
     refresh_display()
     poll()
     if not IS_MAC:
         root.after(100, start)
-    root.mainloop()
+    app.mainloop()
 
 
 def main():
     global FFMPEG_EXE
+    HOST_LOG.install()  # [2026.12.03.3] (before anything is printed)
     set_tablet_posture(False)  # Left on if the host stopped mid-stream.
 
     if os.name != "nt" and not IS_MAC:
@@ -3857,4 +4162,16 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        # [2026.12.03.3] started without a console (pythonw): say what went wrong
+        import traceback
+        traceback.print_exc()
+        if (os.name == "nt" or IS_MAC) and os.environ.get("DK_NO_GUI") != "1":
+            try:
+                from tkinter import messagebox
+                messagebox.showerror("DK Remote stopped", f"{exc}\n\nThe full log: {HOST_LOG.path or 'host.log'}")
+            except Exception:
+                pass
+        raise
