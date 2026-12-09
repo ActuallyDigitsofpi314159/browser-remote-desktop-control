@@ -50,29 +50,23 @@ test('non-reference pictures do not move frame_num on', () => {
   assert.equal(state.lost, 0);
 });
 
-test('with NVENC intra-refresh a lost frame still asks for a keyframe (it smeared until the sweep)', () => {
+test('with NVENC intra-refresh the picture repairs itself: no keyframe asked, nothing held', () => {
+  // ([2026.12.09] asking restarts the host's capture: freezes and blocky keyframes every few seconds)
   const context = receiver(true), state = {refNum: null, lost: 0};
   context.hwFrameCheck(state, slice(0, {idr: true}));
-  context.clock = 5000;
   context.hwFrameCheck(state, slice(3));
   assert.equal(state.lost, 1);
-  assert.equal(context.asks, 1);
-  assert.equal(state.broken, true);
-  assert.equal(state.holdUntil, 6200, 'the last good picture is held for 1.2 s at most');
+  assert.equal(context.asks, 0);
+  assert.equal(state.holdUntil, undefined);
 });
 
-test('frames lost all the time: it stops holding the picture (only asks)', () => {
-  const context = receiver(true), state = {refNum: null, lost: 0};
-  for (let k = 0; k < 6; k++) {
-    context.clock = 1000 + k * 1500;
-    context.hwLost(state);
-  }
-  assert.equal(state.holds.length, 4, 'four holds in 10 s, then no more');
-  assert.equal(state.holdUntil, 1000 + 3 * 1500 + 1200);
-  assert.equal(context.asks, 6);
-  context.clock = 30000;
-  context.hwLost(state);
-  assert.equal(state.holdUntil, 31200, 'holds again once it has calmed down');
+test('without intra-refresh a lost frame asks for one keyframe', () => {
+  const context = receiver(false), state = {refNum: null, lost: 0};
+  context.hwFrameCheck(state, slice(0, {idr: true}));
+  context.hwFrameCheck(state, slice(3));
+  context.hwFrameCheck(state, slice(4));
+  assert.equal(state.lost, 1);
+  assert.equal(context.asks, 1);
 });
 
 test('frame_num wraps at its maximum', () => {

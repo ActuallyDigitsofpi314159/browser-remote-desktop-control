@@ -38,7 +38,7 @@ except ImportError:  # Older checkouts without the display manager.
 HOST = "127.0.0.1"
 BIND_HOST = os.environ.get("DK_BIND_HOST", HOST)
 PORT = 8765
-BUILD_VERSION = "2026.12.08.1"
+BUILD_VERSION = "2026.12.09.1"
 IS_MAC = sys.platform == "darwin"
 
 
