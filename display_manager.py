@@ -92,6 +92,7 @@ DEFAULT_CONFIG = {
 # MTT (VirtualDrivers) virtual monitor. Its EDID manufacturer is "MTT".
 VIRTUAL_MARKERS = ("mtt1337", "mttvdd", "vdd by mtt", "virtual display driver")
 AWAY = "away"  # The lease that away mode holds. It never sets the mode.
+DK_REMOTE = "dk-remote"  # (remote_host.py ManagedDisplay.NAME)
 
 
 def log(*parts):
@@ -338,7 +339,10 @@ class DisplayManager:
                     self.save()
 
     def _current_mode(self):
-        for lease in sorted(self.leases.values(), key=lambda value: value.get("since", 0)):
+        # [2026.12.08] DK Remote's size first (it always wins: a Sunshine lease can outlive
+        # its Moonlight stream), then the oldest other stream's.
+        order = sorted(self.leases.items(), key=lambda item: (item[0] != DK_REMOTE, item[1].get("since", 0)))
+        for _name, lease in order:
             if lease.get("mode"):
                 return lease["mode"]
         return None

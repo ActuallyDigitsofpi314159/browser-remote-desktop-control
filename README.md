@@ -99,6 +99,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install_display_manager.ps
 
 This installs `display_manager.py` as two scheduled tasks: the manager at sign-in, and a startup recovery task. Then choose **virtual-auto** in DK Remote. For Sunshine, add the *Do* and *Undo* commands the script prints under **Configuration → General → Command Preparations**, set **Display Device configuration** to *Disabled*, and leave **Output Name** empty.
 
+DK Remote always sets the display size when it connects, even if Sunshine still holds the display. (Sunshine only runs *Undo* when the app is quit in Moonlight, so after a plain disconnect it still holds it.) A Moonlight stream that is really live at the same time changes size with it.
+
 **It always comes back:**
 - Each app holds a lease, and the monitors return when the last lease ends, including when an app crashes.
 - The streaming layout is never saved, so a restart brings the normal layout back.
@@ -152,6 +154,14 @@ Over SSH it sets up four things:
 4. **An internet backup for the PC** (below). Skip it with `-NoInternetBackup`; add `-InternetBackupOnly` to set up just this.
 
 Give the PC and the Pi fixed addresses in your router, or run the script again if one changes. Add `-Overwrite` if the address still points to an old, deleted DK Remote tunnel.
+
+**The Pi moved** (a new address, or its jobs moved to another Pi with the same relay secret, like the move from the Pi 3B to the Pi 4B): point the PC at it without logging in to the Pi, in an administrator PowerShell, then restart DK Remote. It updates the video relay, the internet backup and the firewall rule, and checks that the relay answers:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\pi_moved.ps1 -Address 192.168.1.40
+```
+
+The host's log says `The relay on the Pi isn't answering` while the PC still points at the old address.
 
 ### Internet backup through the Pi
 

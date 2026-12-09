@@ -91,6 +91,18 @@ class LeaseRules(unittest.TestCase):
         self.assertFalse(m.active)
         self.assertEqual(m.backend.calls[-1], ("restore", {"paths": 2, "modes": 4, "data": "normal-layout"}, True))
 
+    def test_a_layout_fix_uses_dk_remotes_size_over_a_leftover_sunshine_lease(self):
+        # (Sunshine's lease outlives a Moonlight stream that wasn't quit)
+        b = FakeBackend()
+        m = manager(b)
+        m.acquire("sunshine", process="sunshine.exe", mode={"width": 2560, "height": 1440})
+        m.clock.now += 600
+        phone = {"width": 1206, "height": 2334, "fps": 60}
+        m.acquire("dk-remote", pid=100, mode=phone)
+        b.streaming_layout = False
+        m.tick()
+        self.assertEqual(b.calls[-1], ("activate", phone))
+
     def test_away_mode_keeps_the_virtual_display_between_streams(self):
         b = FakeBackend()
         m = manager(b)

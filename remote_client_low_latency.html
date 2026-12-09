@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="dk-remote-build" content="2026.12.03.3">
+<meta name="dk-remote-build" content="2026.12.08.1">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -147,7 +147,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 </dl><p class="note" id="dNote">The sender timeline is estimated from RTP clock mapping. Capture/encode and upstream buffering are not measured by this FFmpeg pipeline. Input-to-screen latency needs a separate measurement.</p></section>
 <script>
 (function(){"use strict";
-var CLIENT_BUILD="2026.12.03.3";
+var CLIENT_BUILD="2026.12.08.1";
 // [2026.12.02] frame rate: a slow device asks the PC for fewer frames instead of stuttering
 var FPS_STEPS=[60,45,30,20,15],fpsChoice=null,streamFps=60,fpsBehind=0,fpsHealthy=0,fpsGraceUntil=0,fpsProbe=null,fpsProbeFailed=false;
 // [2026.12.03] hardware decoder: frames are taken before the browser's WebRTC decoder
@@ -231,7 +231,14 @@ var bytes=[],zeros=0;for(var k=i+4;k<data.length&&bytes.length<24;k++){var b=dat
 var pos=0,bit=function(){if((pos>>3)>=bytes.length){throw new Error("short");}var v=(bytes[pos>>3]>>(7-(pos&7)))&1;pos++;return v;},ue=function(){var z=0;while(!bit()){if(++z>31){throw new Error("bad");}}var v=0;for(var n=0;n<z;n++){v=v*2+bit();}return (1<<z)-1+v;};
 try{ue();ue();ue();var num=0;for(var f=0;f<frameBits;f++){num=num*2+bit();}return{num:num,ref:(data[i+3]>>5)&3,idr:type===5};}catch(e){return null;}}return null;}
 function hwFrameCheck(state,data){if(!spsFrameBits){return;}var slice=sliceFrameNum(data,spsFrameBits);if(!slice){return;}var max=1<<spsFrameBits;
-if(slice.idr){state.refNum=slice.num;return;}if(state.refNum!==null&&slice.num!==(state.refNum+1)%max){state.lost++;if(!(hostInfo&&hostInfo.intraRefresh)){hwAskKey(state);}}if(slice.ref){state.refNum=slice.num;}}
+if(slice.idr){state.refNum=slice.num;return;}if(state.refNum!==null&&slice.num!==(state.refNum+1)%max){state.lost++;hwLost(state);}if(slice.ref){state.refNum=slice.num;}}
+// [2026.12.08] A lost frame smeared the picture with motion until the host's refresh sweep
+// (or a keyframe) cleaned it up, because the frames after it build on the damaged one. Now this
+// receiver asks for a keyframe at once (also with NVENC's refresh sweep), and holds the last good
+// picture until it comes (1.2 s at most, then the frames are shown again). When frames go missing
+// all the time, holding would mostly freeze the picture: then it only asks.
+function hwLost(state){var now=performance.now();state.broken=true;state.lastAsk=0;hwAskKey(state);
+state.holds=(state.holds||[]).filter(function(t){return now-t<10000;});if(state.holds.length<4){state.holds.push(now);state.holdUntil=now+1200;}}
 function hwStart(streams){hwStop();var gen=new MediaStreamTrackGenerator({kind:"video"});var state={gen:gen,writer:gen.writable.getWriter(),decoder:null,codec:"",waitKey:true,sent:new Map(),rtp0:null,lastRtp:null,late:0,errorTimes:[],received:0,decoded:0,dropped:0,errors:0,lastAsk:0,count:null,refNum:null,lost:0};spsFrameBits=0;
 state.decoder=new VideoDecoder({output:function(frame){hwOutput(state,frame);},error:function(e){hwError(state,e);}});hw=state;var reader=streams.readable.getReader();
 var pump=function(){reader.read().then(function(r){if(r.done||hw!==state){return;}try{hwChunk(state,r.value);}catch(e){hwError(state,e);}pump();},function(){});};pump();return gen;}
@@ -241,7 +248,7 @@ function hwChunk(state,f){state.received++;var key=f.type==="key",meta=f.getMeta
 if(!key&&state.lastRtp!==null&&((rtp-state.lastRtp)|0)<=0){state.late++;return;}
 if(key){allowFrameGaps(data);var codec=avcCodec(data);if(codec&&(codec!==state.codec||state.decoder.state!=="configured")){state.decoder.configure({codec:codec,hardwareAcceleration:decoderChoice==="hardware"||hwCapable?"prefer-hardware":"no-preference",optimizeForLatency:true});state.codec=codec;}state.waitKey=!state.codec;}
 if(state.waitKey||state.decoder.state!=="configured"){hwAskKey(state);return;}
-hwFrameCheck(state,data);if(state.rtp0===null){state.rtp0=rtp;}state.lastRtp=rtp;var ts=Math.round(((rtp-state.rtp0)>>>0)/90*1000);state.sent.set(ts,[rtp,performance.now()]);trimMap(state.sent,120);
+if(key){state.broken=false;state.holdUntil=0;}hwFrameCheck(state,data);if(!key&&state.broken){hwAskKey(state);if(performance.now()<state.holdUntil){state.held=(state.held||0)+1;return;}}if(state.rtp0===null){state.rtp0=rtp;}state.lastRtp=rtp;var ts=Math.round(((rtp-state.rtp0)>>>0)/90*1000);state.sent.set(ts,[rtp,performance.now()]);trimMap(state.sent,120);
 state.decoder.decode(new EncodedVideoChunk({type:key?"key":"delta",timestamp:ts,data:data}));}
 function hwOutput(state,frame){var info=state.sent.get(frame.timestamp);state.sent.delete(frame.timestamp);if(hw!==state){frame.close();return;}state.decoded++;state.errors=0;lastVideoProgressAt=Date.now();var now=performance.now();if(info){smooth("decode",now-info[1]);}
 // Rendering behind: drop this picture (not a reference: nothing breaks) rather than queue it

@@ -38,7 +38,7 @@ except ImportError:  # Older checkouts without the display manager.
 HOST = "127.0.0.1"
 BIND_HOST = os.environ.get("DK_BIND_HOST", HOST)
 PORT = 8765
-BUILD_VERSION = "2026.12.03.3"
+BUILD_VERSION = "2026.12.08.1"
 IS_MAC = sys.platform == "darwin"
 
 
@@ -610,7 +610,12 @@ class ManagedDisplay:
             except RuntimeError as exc:
                 raise RuntimeError("Automatic virtual display: " + str(exc)) from exc
             self.held = True
-            self.first = bool(reply.get("first", True))
+            # [2026.12.08] DK Remote sets the size even when another app holds the display too.
+            # Sunshine keeps its lease after Moonlight disconnects without quitting the app
+            # (its Undo command only runs on quit), so DK Remote was stuck at the size
+            # Moonlight last used. Kineto's choice: DK Remote always wins (a Moonlight stream
+            # that really is live at the same time changes size with it).
+            self.first = True
             others = [name for name in reply.get("holders", []) if name != self.NAME]
             print(f"[display] Streaming layout on ({reply.get('display')})" +
                   (f"; also used by {', '.join(others)}" if others else ""))
@@ -3495,8 +3500,40 @@ def desktop_gui():
     app.geometry("1080x720")
     app.minsize(900, 640)
     app.configure(padx=18, pady=14)
-    root = ttk.Frame(app, width=520)  # (the controls)
-    root.pack(side="left", fill="y")
+    # [2026.12.08] the controls scroll (with a scrollbar and the mouse wheel) when the window
+    # is shorter than they are: the buttons at the bottom were cut off
+    side = ttk.Frame(app)
+    side.pack(side="left", fill="y")
+    side_bar = ttk.Scrollbar(side, orient="vertical")
+    side_canvas = tk.Canvas(side, highlightthickness=0, borderwidth=0, yscrollcommand=side_bar.set,
+                            background=ttk.Style().lookup("TFrame", "background") or app.cget("background"))
+    side_bar.configure(command=side_canvas.yview)
+    side_bar.pack(side="right", fill="y", padx=(4, 0))
+    side_canvas.pack(side="left", fill="y", expand=True)
+    root = ttk.Frame(side_canvas, width=520)  # (the controls)
+    side_canvas.create_window((0, 0), window=root, anchor="nw")
+
+    def side_resized(_event=None):
+        side_canvas.configure(scrollregion=side_canvas.bbox("all"), width=root.winfo_reqwidth())
+
+    root.bind("<Configure>", side_resized)
+
+    def side_wheel(event):
+        # (only while the pointer is over the controls: the log scrolls by itself)
+        under = app.winfo_containing(event.x_root, event.y_root)
+        inside = under is not None and (str(under) == str(side) or str(under).startswith(str(side) + "."))
+        if not inside or side_canvas.yview() == (0.0, 1.0):
+            return
+        if getattr(event, "num", 0) in (4, 5):  # (Linux)
+            step = -1 if event.num == 4 else 1
+        elif IS_MAC:
+            step = -event.delta
+        else:
+            step = -round(event.delta / 120) or (-1 if event.delta > 0 else 1)
+        side_canvas.yview_scroll(step, "units")
+
+    for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+        app.bind_all(sequence, side_wheel, add="+")
     log_side = ttk.Frame(app)
     log_side.pack(side="left", fill="both", expand=True, padx=(18, 0))
     events = queue.Queue()
