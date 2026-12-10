@@ -51,6 +51,80 @@ class Decisions(unittest.TestCase):
         self.assertEqual(w.step(True, False), "direct")
 
 
+    def test_outage_after_outage(self):
+        # [2026.12.09] the backup works for a second outage too
+        w = pi.Watcher()
+        for _ in range(2):
+            w.step(False, True)
+            w.step(False, True)
+            self.assertTrue(w.on_pi)
+            for _ in range(pi.OKS_TO_RETURN):
+                w.step(True, True)
+            self.assertFalse(w.on_pi)
+
+    def test_the_test_button(self):
+        w = pi.Watcher()
+        self.assertEqual(w.step(True, True, True), "pi", "on at once, with the PC's internet working")
+        self.assertIsNone(w.step(True, True, True))
+        self.assertEqual(w.step(True, True, False), "direct", "off at once when the test ends")
+        self.assertTrue(w.test_ended)
+        self.assertIsNone(w.step(True, True, False))
+
+    def test_the_test_with_the_pi_not_answering(self):
+        w = pi.Watcher()
+        self.assertIsNone(w.step(True, False, True))
+        self.assertFalse(w.on_pi)
+
+    def test_test_ends_during_a_real_outage(self):
+        w = pi.Watcher()
+        w.step(True, True, True)
+        self.assertIsNone(w.step(False, True, False), "the PC's own internet is down: stays on the Pi")
+        self.assertTrue(w.on_pi)
+
+
+class Forced(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.old = pi.FORCE_FILE
+        pi.FORCE_FILE = os.path.join(self.dir, "force-pi.json")
+
+    def tearDown(self):
+        pi.FORCE_FILE = self.old
+
+    def test_on_off_and_15_minutes_at_most(self):
+        self.assertFalse(pi.forced())
+        pi.set_forced(True, now=1000)
+        self.assertTrue(pi.forced(now=1000 + 14 * 60))
+        self.assertFalse(pi.forced(now=1000 + 16 * 60))
+        self.assertFalse(os.path.exists(pi.FORCE_FILE), "an old test is tidied away")
+        pi.set_forced(True)
+        pi.set_forced(False)
+        self.assertFalse(pi.forced())
+
+
+class Rounds(unittest.TestCase):
+    def test_an_error_in_a_round_doesnt_end_the_watcher(self):
+        calls = []
+        def boom(*a):
+            calls.append(1)
+            if len(calls) == 1:
+                raise PermissionError("in use")
+            raise SystemExit
+        old_round, old_sleep, old_single, old_load = pi.watch_round, pi.time.sleep, pi.single_instance, pi.load_proxy
+        old_settings, old_log = pi.WindowsProxy, pi.log
+        logged = []
+        try:
+            pi.watch_round, pi.time.sleep, pi.single_instance = boom, lambda s: None, lambda: True
+            pi.load_proxy, pi.WindowsProxy, pi.log = (lambda: "192.168.1.40:3128"), FakeSettings, logged.append
+            with self.assertRaises(SystemExit):
+                pi.watch()
+        finally:
+            pi.watch_round, pi.time.sleep, pi.single_instance, pi.load_proxy = old_round, old_sleep, old_single, old_load
+            pi.WindowsProxy, pi.log = old_settings, old_log
+        self.assertEqual(len(calls), 2, "the round after the error still ran")
+        self.assertTrue(any("carries on" in line for line in logged))
+
+
 class Settings(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()

@@ -38,7 +38,7 @@ except ImportError:  # Older checkouts without the display manager.
 HOST = "127.0.0.1"
 BIND_HOST = os.environ.get("DK_BIND_HOST", HOST)
 PORT = 8765
-BUILD_VERSION = "2026.12.09.1"
+BUILD_VERSION = "2026.12.09.2"
 IS_MAC = sys.platform == "darwin"
 
 
@@ -3417,6 +3417,31 @@ class _LogStream:
 HOST_LOG = HostLog()
 
 
+def internet_state_dir():
+    return Path(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")) / "DKRemote"
+
+
+def internet_test(on=None):
+    """[2026.12.09] The "Test the Pi backup" button: on=True starts it (the watcher, pi_internet.py,
+    then sends new connections through the Pi for up to 15 minutes), False stops it, None says
+    whether it's on."""
+    force = internet_state_dir() / "force-pi.json"
+    if on is None:
+        try:
+            return time.time() < float(json.loads(force.read_text(encoding="utf-8")).get("until", 0))
+        except (OSError, ValueError, TypeError, AttributeError):
+            return False
+    if on:
+        force.parent.mkdir(parents=True, exist_ok=True)
+        force.write_text(json.dumps({"until": time.time() + 15 * 60}), encoding="utf-8")
+    else:
+        try:
+            force.unlink()
+        except OSError:
+            pass
+    return on
+
+
 def internet_route_text(now=None, state_path=None, config_path=None):
     """[2026.12.03.3] For the host window: is this PC's internet going through the Pi?"""
     if IS_MAC:
@@ -3424,7 +3449,7 @@ def internet_route_text(now=None, state_path=None, config_path=None):
     config_path = config_path or (BASE / "pi_internet.json")
     if not Path(config_path).exists():
         return "Internet: direct (no backup through the Pi; setup_pi_relay.ps1 sets one up)"
-    state_path = state_path or Path(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")) / "DKRemote" / "internet.json"
+    state_path = state_path or internet_state_dir() / "internet.json"
     try:
         data = json.loads(Path(state_path).read_text(encoding="utf-8"))
         fresh = (now or time.time()) - float(data.get("at", 0)) < 30
@@ -3433,6 +3458,9 @@ def internet_route_text(now=None, state_path=None, config_path=None):
     if not fresh:
         return ("Internet: direct. The Pi backup watcher isn't running (it starts at sign-in; "
                 "or run: .venv\\Scripts\\python.exe pi_internet.py watch)")
+    if data.get("forced"):
+        return ("Internet: THROUGH THE PI (test). Open a website to try it; Stop the test goes back."
+                if data.get("viaPi") else "Internet: test on, but the Pi's proxy isn't answering")
     if data.get("viaPi"):
         return f"Internet: THROUGH THE PI (backup). This PC's own connection: {data.get('why') or 'down'}."
     if data.get("direct") == "up":
@@ -3558,7 +3586,18 @@ def desktop_gui():
     ttk.Label(root, textvariable=display, wraplength=490).pack(anchor="w", pady=(0, 6))
     if not IS_MAC:
         internet_label = ttk.Label(root, textvariable=internet, wraplength=490)
-        internet_label.pack(anchor="w", pady=(0, 12))
+        internet_label.pack(anchor="w", pady=(0, 4))
+        # [2026.12.09] try the backup without waiting for an outage (15 minutes at most)
+        internet_test_button = ttk.Button(root, command=lambda: (internet_test(not internet_test()),
+                                                                 internet_test_label(), internet.set(internet_route_text())))
+
+        def internet_test_label():
+            internet_test_button.configure(text="Stop the test (back to direct)" if internet_test()
+                                           else "Test the Pi backup (15 minutes)")
+
+        internet_test_label()
+        if (BASE / "pi_internet.json").exists():
+            internet_test_button.pack(fill="x", pady=(0, 12))
     elevated = is_admin()
     permission_text = ("Input: grant Terminal/Python Accessibility in macOS Privacy & Security" if IS_MAC else
                        "Input: administrator — Task Manager and elevated games supported" if elevated else
@@ -4098,6 +4137,8 @@ def desktop_gui():
         if not closing:
             check_display()
             internet.set(internet_route_text())
+            if not IS_MAC:
+                internet_test_label()
             root.after(2500, refresh_display)
     refresh_display()
     poll()

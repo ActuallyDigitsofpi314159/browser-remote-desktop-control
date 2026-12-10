@@ -32,6 +32,9 @@ STATE_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~
 STATE_FILE = os.path.join(STATE_DIR, "internet.json")  # (DK Remote's host reads it too)
 SAVED_FILE = os.path.join(STATE_DIR, "proxy-before.json")
 LOG_FILE = os.path.join(STATE_DIR, "internet.log")
+# [2026.12.09] the host window's "Test the Pi backup" button: {"until": time} (15 minutes at most)
+FORCE_FILE = os.path.join(STATE_DIR, "force-pi.json")
+FORCE_MAX = 15 * 60
 
 CHECK_EVERY = 5.0        # seconds between checks
 RECHECK_AFTER = 2.0      # a failed check is repeated this soon
@@ -62,7 +65,45 @@ def write_json(path, data):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f)
-    os.replace(tmp, path)
+    # [2026.12.09] Windows refuses to replace a file another program has open (the host window
+    # reads internet.json every few seconds): try again a moment later
+    for attempt in range(10):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.05)
+
+
+def forced(now=None):
+    """True while the host window's test is on (it ends by itself after FORCE_MAX)."""
+    data = read_json(FORCE_FILE)
+    if not isinstance(data, dict):
+        return False
+    try:
+        until = float(data.get("until", 0))
+    except (TypeError, ValueError):
+        until = 0
+    if (now or time.time()) < min(until, (now or time.time()) + FORCE_MAX):
+        return True
+    try:
+        os.remove(FORCE_FILE)
+    except OSError:
+        pass
+    return False
+
+
+def set_forced(on, now=None):
+    """The host window's button: start (15 minutes) or stop the test."""
+    if on:
+        write_json(FORCE_FILE, {"until": (now or time.time()) + FORCE_MAX})
+    else:
+        try:
+            os.remove(FORCE_FILE)
+        except OSError:
+            pass
 
 
 def read_json(path, default=None):
@@ -223,9 +264,27 @@ class Watcher:
         self.on_pi = on_pi
         self.fails = 0
         self.oks = 0
+        self.was_forced = False
+        self.test_ended = False
 
-    def step(self, direct_ok, pi_ok):
-        """Returns "pi", "direct" or None (no change)."""
+    def step(self, direct_ok, pi_ok, force=False):
+        """Returns "pi", "direct" or None (no change). force: the host window's test."""
+        self.test_ended = False
+        if force:
+            self.was_forced = True
+            if not self.on_pi and pi_ok:
+                self.on_pi = True
+                self.fails = self.oks = 0
+                return "pi"
+            return None
+        if self.was_forced:
+            # (the test is over: straight back, unless this PC's own connection is down)
+            self.was_forced = False
+            if self.on_pi and direct_ok:
+                self.on_pi = False
+                self.oks = 1
+                self.test_ended = True
+                return "direct"
         if direct_ok:
             self.fails = 0
             self.oks += 1
@@ -277,30 +336,13 @@ def watch():
     me = os.path.abspath(__file__)
     started_mtime = os.path.getmtime(me)
     log(f"Watching this PC's internet; backup: the Pi's proxy {proxy}" + (" (in use)" if watcher.on_pi else ""))
-    last_report = None
     while True:
-        connect, names = direct_check()
-        direct = connect and names
-        if not direct and not watcher.on_pi:
-            time.sleep(RECHECK_AFTER)  # (one slow answer isn't an outage)
-            connect, names = direct_check()
-            direct = connect and names
-        pi = proxy_check(proxy) if (not direct or watcher.on_pi) else True
-        change = watcher.step(direct, pi)
-        why = "ok" if direct else ("names don't resolve (DNS)" if connect else "new connections fail")
-        if change == "pi":
-            use_pi(settings, proxy)
-            log(f"This PC's internet: {why}. New connections now go through the Pi ({proxy}).")
-        elif change == "direct":
-            use_direct(settings)
-            log("This PC's internet works again: back to direct." if direct else
-                "The Pi's proxy stopped answering: back to direct.")
-        report = {"direct": "up" if direct else "down", "why": why, "viaPi": watcher.on_pi, "pi": pi, "proxy": proxy}
-        if report != last_report:
-            if not direct and not pi and not watcher.on_pi:
-                log(f"This PC's internet: {why}, and the Pi's proxy isn't answering either.")
-            last_report = report
-        write_json(STATE_FILE, dict(report, at=time.time()))
+        # [2026.12.09] an error no longer ends the watcher (it did: after that, no backup until
+        # the next sign-in). It's logged, and the next round goes on.
+        try:
+            proxy = watch_round(settings, watcher, proxy)
+        except Exception as exc:
+            log(f"Error (the watcher carries on): {exc!r}")
         time.sleep(CHECK_EVERY)
         # Updated by git pull: run the new copy (it carries on from the saved state).
         try:
@@ -309,6 +351,49 @@ def watch():
                 restart_updated(me)
         except OSError:
             pass
+
+
+_last_report = [None]
+
+
+def watch_round(settings, watcher, proxy):
+    """One check: returns the Pi's proxy address (read again each time, so pi_moved.ps1's
+    new address is used at once)."""
+    new_proxy = load_proxy() or proxy
+    if new_proxy != proxy:
+        log(f"The Pi's proxy is now {new_proxy} (was {proxy}).")
+        proxy = new_proxy
+        if watcher.on_pi:
+            use_pi(settings, proxy)
+    force = forced()
+    connect, names = direct_check()
+    direct = connect and names
+    if not direct and not watcher.on_pi and not force:
+        time.sleep(RECHECK_AFTER)  # (one slow answer isn't an outage)
+        connect, names = direct_check()
+        direct = connect and names
+    pi = proxy_check(proxy) if (not direct or watcher.on_pi or force) else True
+    change = watcher.step(direct, pi, force)
+    why = "ok" if direct else ("names don't resolve (DNS)" if connect else "new connections fail")
+    if change == "pi":
+        use_pi(settings, proxy)
+        log(f"Test from the host window: new connections now go through the Pi ({proxy})." if force else
+            f"This PC's internet: {why}. New connections now go through the Pi ({proxy}).")
+    elif change == "direct":
+        use_direct(settings)
+        log("The test is over: back to direct." if watcher.test_ended else
+            "This PC's internet works again: back to direct." if direct else
+            "The Pi's proxy stopped answering: back to direct.")
+    report = {"direct": "up" if direct else "down", "why": why, "viaPi": watcher.on_pi, "pi": pi,
+              "proxy": proxy, "forced": force}
+    if report != _last_report[0]:
+        if force and not pi:
+            log(f"Test from the host window: the Pi's proxy ({proxy}) isn't answering.")
+        if not direct and not pi and not watcher.on_pi:
+            log(f"This PC's internet: {why}, and the Pi's proxy isn't answering either.")
+        _last_report[0] = report
+    write_json(STATE_FILE, dict(report, at=time.time()))
+    return proxy
 
 
 def main(argv):

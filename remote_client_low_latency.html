@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="dk-remote-build" content="2026.12.09.1">
+<meta name="dk-remote-build" content="2026.12.09.2">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -147,7 +147,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 </dl><p class="note" id="dNote">The sender timeline is estimated from RTP clock mapping. Capture/encode and upstream buffering are not measured by this FFmpeg pipeline. Input-to-screen latency needs a separate measurement.</p></section>
 <script>
 (function(){"use strict";
-var CLIENT_BUILD="2026.12.09.1";
+var CLIENT_BUILD="2026.12.09.2";
 // [2026.12.02] frame rate: a slow device asks the PC for fewer frames instead of stuttering
 var FPS_STEPS=[60,45,30,20,15],fpsChoice=null,streamFps=60,fpsBehind=0,fpsHealthy=0,fpsGraceUntil=0,fpsProbe=null,fpsProbeFailed=false;
 // [2026.12.03] hardware decoder: frames are taken before the browser's WebRTC decoder
@@ -234,7 +234,7 @@ function hwFrameCheck(state,data){if(!spsFrameBits){return;}var slice=sliceFrame
 if(slice.idr){state.refNum=slice.num;return;}if(state.refNum!==null&&slice.num!==(state.refNum+1)%max){state.lost++;hwLost(state);}if(slice.ref){state.refNum=slice.num;}}
 // [2026.12.09] A lost frame: a host without NVENC's refresh sweep is asked for a keyframe (its
 // picture would stay damaged until the next one). With the sweep, the picture repairs itself within
-// a second, so nothing is asked. (2026.12.09.1 asked every time and held the last picture up to 1.2 s:
+// a second, so nothing is asked. (2026.12.08.1 asked every time and held the last picture up to 1.2 s:
 // each ask restarts the host's capture, whose first keyframe is big and starved, which lost frames
 // again: freezes and blocky pictures every few seconds. Back to how 2026.12.03.3 did it.)
 function hwLost(state){if(!(hostInfo&&hostInfo.intraRefresh)){hwAskKey(state);}}
@@ -247,17 +247,38 @@ function hwChunk(state,f){state.received++;var key=f.type==="key",meta=f.getMeta
 if(!key&&state.lastRtp!==null&&((rtp-state.lastRtp)|0)<=0){state.late++;return;}
 if(key){allowFrameGaps(data);var codec=avcCodec(data);if(codec&&(codec!==state.codec||state.decoder.state!=="configured")){state.decoder.configure({codec:codec,hardwareAcceleration:decoderChoice==="hardware"||hwCapable?"prefer-hardware":"no-preference",optimizeForLatency:true});state.codec=codec;}state.waitKey=!state.codec;}
 if(state.waitKey||state.decoder.state!=="configured"){hwAskKey(state);return;}
-hwFrameCheck(state,data);if(state.rtp0===null){state.rtp0=rtp;}state.lastRtp=rtp;var ts=Math.round(((rtp-state.rtp0)>>>0)/90*1000);state.sent.set(ts,[rtp,performance.now()]);trimMap(state.sent,120);
-state.decoder.decode(new EncodedVideoChunk({type:key?"key":"delta",timestamp:ts,data:data}));}
+hwFeed(state,{key:key,rtp:rtp,data:data,slice:spsFrameBits?sliceFrameNum(data,spsFrameBits):null});}
+// [2026.12.09] Frames in order. When a packet is lost, Chrome asks the host to send it again
+// (NACK) and meanwhile hands over the frames after it, which are complete. Decoding those at
+// once built them on a picture with a hole in it (motion smeared until NVENC's sweep came down,
+// every few seconds on Wi-Fi), and the resent frame, now older than the last one decoded, was
+// thrown away as late. So when a frame is missing, the next ones wait (about one round trip,
+// 40-160 ms) for it: it is decoded first, then they are. If it doesn't come, they are decoded
+// anyway (the sweep or a keyframe repairs the picture, as before).
+function hwInSeq(state,slice){return !slice||slice.idr||state.refNum===null||slice.num===(state.refNum+1)%(1<<spsFrameBits);}
+function hwWaitMs(){return Math.max(40,Math.min(160,Math.round((Number.isFinite(controlRtt)?controlRtt:60)*1.5)+30));}
+function hwFeed(state,it){var h=state.hold;if(!it.key&&state.lastRtp!==null&&((it.rtp-state.lastRtp)|0)<=0){state.late++;return;}
+if(h){if(it.key){state.late+=h.q.length;state.hold=null;hwDecode(state,it);return;}
+var i=h.q.length;while(i>0&&((h.q[i-1].rtp-it.rtp)|0)>0){i--;}h.q.splice(i,0,it);hwDrain(state,performance.now());return;}
+if(it.key||hwInSeq(state,it.slice)){hwDecode(state,it);return;}
+var wait=hwWaitMs();state.hold={q:[it],until:performance.now()+wait};state.waits=(state.waits||0)+1;
+setTimeout(function(){if(hw===state){hwDrain(state,performance.now());}},wait+5);}
+function hwDrain(state,now){var h=state.hold;if(!h){return;}
+while(h.q.length&&hwInSeq(state,h.q[0].slice)){hwDecode(state,h.q.shift());}
+if(!h.q.length){state.hold=null;state.resent=(state.resent||0)+1;return;}
+if(now>=h.until){state.hold=null;for(var i=0;i<h.q.length;i++){hwDecode(state,h.q[i]);}}}
+function hwDecode(state,it){if(!it.key&&state.lastRtp!==null&&((it.rtp-state.lastRtp)|0)<=0){state.late++;return;}
+hwFrameCheck(state,it.data);if(state.rtp0===null){state.rtp0=it.rtp;}state.lastRtp=it.rtp;var ts=Math.round(((it.rtp-state.rtp0)>>>0)/90*1000);state.sent.set(ts,[it.rtp,performance.now()]);trimMap(state.sent,120);
+if(state.decoder.state!=="configured"){return;}state.decoder.decode(new EncodedVideoChunk({type:it.key?"key":"delta",timestamp:ts,data:it.data}));}
 function hwOutput(state,frame){var info=state.sent.get(frame.timestamp);state.sent.delete(frame.timestamp);if(hw!==state){frame.close();return;}state.decoded++;state.errors=0;lastVideoProgressAt=Date.now();var now=performance.now();if(info){smooth("decode",now-info[1]);}
 // Rendering behind: drop this picture (not a reference: nothing breaks) rather than queue it
 if(state.writer.desiredSize!==null&&state.writer.desiredSize<=0){state.dropped++;frame.close();return;}
 state.writer.write(frame).catch(function(){});if(info){frameShown(info[0],performance.timeOrigin+now+8);}}
 function hwError(state,e){if(hw!==state){return;}state.errors++;var at=performance.now();state.errorTimes=state.errorTimes.filter(function(t){return at-t<60000;});state.errorTimes.push(at);logLine("Hardware decoder: "+(e&&e.message?e.message:e)+".","error");
 if(state.errors>=3||state.decoded===0&&state.errors>=2||state.errorTimes.length>5){hwBroken=true;if(decoderChoice==="auto"){try{localStorage.setItem("dkHwDecode","off");}catch(err){}}scheduleReconnect("The hardware decoder failed; using the browser's decoder.");return;}
-try{if(state.decoder.state==="closed"){state.decoder=new VideoDecoder({output:function(frame){hwOutput(state,frame);},error:function(err){hwError(state,err);}});}else{state.decoder.reset();}}catch(err){}state.codec="";state.waitKey=true;state.refNum=null;hwAskKey(state);}
+try{if(state.decoder.state==="closed"){state.decoder=new VideoDecoder({output:function(frame){hwOutput(state,frame);},error:function(err){hwError(state,err);}});}else{state.decoder.reset();}}catch(err){}state.codec="";state.waitKey=true;state.refNum=null;state.hold=null;hwAskKey(state);}
 // The browser's stats don't see these frames: count them here.
-function hwStats(){if(!hw){return;}var now=performance.now(),c=hw.count;if(c&&now>c.t){metrics.decodedFps=(hw.decoded-c.n)*1000/(now-c.t);metrics.receivedFps=(hw.received-c.r)*1000/(now-c.t);metrics.fps=metrics.decodedFps;}hw.count={n:hw.decoded,r:hw.received,t:now};metrics.decoder="GPU (WebCodecs)"+(hw.dropped?" / "+hw.dropped+" pictures skipped (screen busy)":"")+(hw.late?" / "+hw.late+" late frames dropped":"")+(hw.lost?" / "+hw.lost+" lost frames"+(hostInfo&&hostInfo.intraRefresh?" (repaired by intra-refresh)":" (keyframe asked)"):"")+(hw.errorTimes.length?" / "+hw.errorTimes.length+" decoder restarts":"");}
+function hwStats(){if(!hw){return;}var now=performance.now(),c=hw.count;if(c&&now>c.t){metrics.decodedFps=(hw.decoded-c.n)*1000/(now-c.t);metrics.receivedFps=(hw.received-c.r)*1000/(now-c.t);metrics.fps=metrics.decodedFps;}hw.count={n:hw.decoded,r:hw.received,t:now};metrics.decoder="GPU (WebCodecs)"+(hw.dropped?" / "+hw.dropped+" pictures skipped (screen busy)":"")+(hw.late?" / "+hw.late+" late frames dropped":"")+(hw.resent?" / "+hw.resent+" lost frames resent in time":"")+(hw.lost?" / "+hw.lost+" lost frames"+(hostInfo&&hostInfo.intraRefresh?" (repaired by intra-refresh)":" (keyframe asked)"):"")+(hw.errorTimes.length?" / "+hw.errorTimes.length+" decoder restarts":"");}
 function smooth(key,value){if(!Number.isFinite(value)||value<0||value>30000){return;}metrics[key]=metrics[key]===undefined?value:0.65*metrics[key]+0.35*value;}
 function decodeConnectionLink(value){var link=(value||"").trim(),url;try{url=new URL(link);}catch(e){throw new Error("Paste the connection blob or full link from the host window.");}if(!/^https?:$/.test(url.protocol)||url.username||url.password||url.pathname!=="/"||url.search){throw new Error("The connection link must contain only the host address and code.");}var proof=url.hash.slice(1);if(!/^dk1\.[A-Za-z0-9_-]{22}$/.test(proof)){throw new Error("The connection has no valid access code. Copy it again from the host window.");}try{if(atob(proof.slice(4).replace(/-/g,"+").replace(/_/g,"/")).length!==16){throw new Error();}}catch(e){throw new Error("The access code is damaged. Copy the connection again.");}return{host:url.origin,hostname:url.host.toLowerCase(),proof:proof,link:url.origin+"/#"+proof};}
 async function decodeConnection(value){var raw=(value||"").trim();if(raw.slice(0,4)!=="dk2."){return decodeConnectionLink(raw);}raw=raw.replace(/\s/g,"");if(!/^dk2\.[A-Za-z0-9_-]+$/.test(raw)||raw.length>8192){throw new Error("Invalid connection blob. Copy the complete blob from Python.");}if(typeof DecompressionStream==="undefined"){throw new Error("This browser cannot unpack the blob. Use a current browser or a legacy connection link.");}var reader;try{var binary=atob(raw.slice(4).replace(/-/g,"+").replace(/_/g,"/")),bytes=Uint8Array.from(binary,function(c){return c.charCodeAt(0);});reader=new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate")).getReader();var chunks=[],size=0;while(true){var part=await reader.read();if(part.done){break;}size+=part.value.length;if(size>2048){throw new Error("oversized");}chunks.push(part.value);}var output=new Uint8Array(size),offset=0;chunks.forEach(function(chunk){output.set(chunk,offset);offset+=chunk.length;});return decodeConnectionLink(new TextDecoder("utf-8",{fatal:true}).decode(output));}catch(error){if(reader){reader.cancel().catch(function(){});}throw new Error("The connection blob is damaged or incomplete. Copy a fresh blob from Python.");}}
