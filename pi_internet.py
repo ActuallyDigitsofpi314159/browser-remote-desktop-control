@@ -13,8 +13,13 @@ Not covered: apps that ignore Windows' proxy setting (many games, and UDP such
 as video calls). DK Remote itself uses the Pi's tunnel connector and video relay.
 
     pythonw pi_internet.py watch     run (the "DK Remote Internet Backup" task, at sign-in)
-    python  pi_internet.py status    what it sees now
+    python  pi_internet.py status    what it sees now (and why the Pi isn't answering)
     python  pi_internet.py off       put Windows' proxy setting back now
+
+The host window's buttons (2026.12.14): "Turn the Pi backup on/off" starts the
+watcher / stops it (off stays off at the next sign-in, until turned on again), and
+"Force through the Pi now" sends new connections through the Pi even while this
+PC's own internet works, until it is pressed again.
 
 The setup (setup_pi_relay.ps1) writes pi_internet.json next to this file:
 {"proxy": "192.168.1.30:3128"}
@@ -32,9 +37,11 @@ STATE_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~
 STATE_FILE = os.path.join(STATE_DIR, "internet.json")  # (DK Remote's host reads it too)
 SAVED_FILE = os.path.join(STATE_DIR, "proxy-before.json")
 LOG_FILE = os.path.join(STATE_DIR, "internet.log")
-# [2026.12.09] the host window's "Test the Pi backup" button: {"until": time} (15 minutes at most)
+# [2026.12.14] the host window's "Force through the Pi now" button: {"on": true}, until it is
+# pressed again. (2026.12.09's "Test the Pi backup" wrote {"until": time}: 15 minutes at most.)
 FORCE_FILE = os.path.join(STATE_DIR, "force-pi.json")
-FORCE_MAX = 15 * 60
+# [2026.12.14] "Turn the Pi backup off": the watcher stops (and doesn't start at sign-in) while it's there
+OFF_FILE = os.path.join(STATE_DIR, "backup-off.json")
 
 CHECK_EVERY = 5.0        # seconds between checks
 RECHECK_AFTER = 2.0      # a failed check is repeated this soon
@@ -78,32 +85,46 @@ def write_json(path, data):
 
 
 def forced(now=None):
-    """True while the host window's test is on (it ends by itself after FORCE_MAX)."""
+    """True while the host window's "Force through the Pi now" is on."""
     data = read_json(FORCE_FILE)
     if not isinstance(data, dict):
         return False
-    try:
-        until = float(data.get("until", 0))
-    except (TypeError, ValueError):
-        until = 0
-    if (now or time.time()) < min(until, (now or time.time()) + FORCE_MAX):
+    if data.get("on") is True:
         return True
-    try:
-        os.remove(FORCE_FILE)
-    except OSError:
+    try:  # (an old 15-minute test)
+        if (now or time.time()) < float(data.get("until", 0)):
+            return True
+    except (TypeError, ValueError):
         pass
+    remove_file(FORCE_FILE)
     return False
 
 
 def set_forced(on, now=None):
-    """The host window's button: start (15 minutes) or stop the test."""
+    """The host window's button: force through the Pi (until pressed again), or stop."""
     if on:
-        write_json(FORCE_FILE, {"until": (now or time.time()) + FORCE_MAX})
+        write_json(FORCE_FILE, {"on": True, "since": now or time.time()})
     else:
-        try:
-            os.remove(FORCE_FILE)
-        except OSError:
-            pass
+        remove_file(FORCE_FILE)
+
+
+def turned_off():
+    """True when the host window turned the backup off."""
+    return os.path.exists(OFF_FILE)
+
+
+def set_turned_off(off, now=None):
+    if off:
+        write_json(OFF_FILE, {"since": now or time.time()})
+    else:
+        remove_file(OFF_FILE)
+
+
+def remove_file(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 def read_json(path, default=None):
@@ -175,22 +196,65 @@ def resolves(name):
 
 def direct_check():
     """(new connections work, names resolve) for this PC on its own."""
-    connect = any_true([lambda t=t: tcp_ok(*t) for t in DIRECT_TARGETS], 3.5)
+    # [2026.12.14] by name too: a network that blocks the public DNS servers' addresses
+    # (1.1.1.1 ...) isn't an outage. (In a real one, connections by name fail as well.)
+    connect = any_true([lambda t=t: tcp_ok(*t) for t in DIRECT_TARGETS] +
+                       [lambda n=n: tcp_ok(n, 443) for n in NAMES], 3.5)
     names = any_true([lambda n=n: resolves(n) for n in NAMES], 3.5)
     return connect, names
 
 
 def proxy_check(proxy, timeout=5.0):
     """Can the Pi's proxy open a connection to the internet for us?"""
+    return proxy_diagnose(proxy, timeout)[0]
+
+
+def proxy_diagnose(proxy, timeout=5.0):
+    """[2026.12.14] (works, why not): status and the host window say what's wrong."""
     host, port = proxy.split(":")
     try:
-        with socket.create_connection((host, int(port)), timeout=timeout) as sock:
+        sock = socket.create_connection((host, int(port)), timeout=timeout)
+    except socket.timeout:
+        return False, (f"no answer from {host}: the Pi is off, or on a different network (Wi-Fi) than this PC, "
+                       "or on another address now (pi_moved.ps1 gives this PC its new address)")
+    except ConnectionRefusedError:
+        return False, f"the Pi ({host}) answers, but its proxy isn't running (on the Pi: sudo systemctl restart tinyproxy)"
+    except (OSError, ValueError) as exc:
+        return False, f"can't reach {host} from this PC ({exc.strerror or exc})"
+    try:
+        with sock:
             sock.settimeout(timeout)
             sock.sendall(b"CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\n")
             reply = sock.recv(64)
-            return reply.startswith(b"HTTP/1.") and reply[9:12] == b"200"
-    except (OSError, ValueError):
-        return False
+    except socket.timeout:
+        return False, "the Pi's proxy took the connection but didn't answer in time"
+    except OSError as exc:
+        reply = b""
+        if not isinstance(exc, ConnectionResetError):
+            return False, f"the Pi's proxy cut the connection ({exc.strerror or exc})"
+    code = reply[9:12] if reply.startswith(b"HTTP/1.") else b""
+    if code == b"200":
+        return True, ""
+    me = local_address(host) or "unknown"
+    if code == b"403":
+        return False, (f"the Pi's proxy refused this PC: its address ({me}) isn't on the proxy's list. "
+                       "Run setup_pi_relay.ps1 again to add it")
+    if not reply:
+        return False, (f"the Pi's proxy hung up without answering (often: this PC's address, {me}, "
+                       "isn't on its list; setup_pi_relay.ps1 adds it)")
+    if code:
+        return False, f"the Pi can't reach the internet either (its proxy answered {code.decode('ascii', 'replace')})"
+    return False, "the Pi's proxy gave an answer that isn't a proxy's"
+
+
+def local_address(toward):
+    """This PC's address on the home network (the one the Pi sees)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect((toward, 9))
+            return sock.getsockname()[0]
+    except OSError:
+        return None
 
 
 # ---------------- Windows' proxy setting ----------------
@@ -268,7 +332,7 @@ class Watcher:
         self.test_ended = False
 
     def step(self, direct_ok, pi_ok, force=False):
-        """Returns "pi", "direct" or None (no change). force: the host window's test."""
+        """Returns "pi", "direct" or None (no change). force: the host window's "Force through the Pi now"."""
         self.test_ended = False
         if force:
             self.was_forced = True
@@ -276,6 +340,10 @@ class Watcher:
                 self.on_pi = True
                 self.fails = self.oks = 0
                 return "pi"
+            if self.on_pi and not pi_ok and direct_ok:
+                # [2026.12.14] forced, but the Pi stopped answering: direct until it's back
+                self.on_pi = False
+                return "direct"
             return None
         if self.was_forced:
             # (the test is over: straight back, unless this PC's own connection is down)
@@ -323,6 +391,9 @@ def restart_updated(me):
 
 
 def watch():
+    if turned_off():
+        log("The backup is turned off (host window): not watching.")
+        return 0
     if not single_instance():
         log("Another copy is already watching; this one stops.")
         return 0
@@ -339,6 +410,12 @@ def watch():
     while True:
         # [2026.12.09] an error no longer ends the watcher (it did: after that, no backup until
         # the next sign-in). It's logged, and the next round goes on.
+        if turned_off():
+            # [2026.12.14] "Turn the Pi backup off" in the host window
+            use_direct(settings)
+            remove_file(STATE_FILE)
+            log("Turned off in the host window: direct, and not watching (Turn the Pi backup on starts it again).")
+            return 0
         try:
             proxy = watch_round(settings, watcher, proxy)
         except Exception as exc:
@@ -372,25 +449,25 @@ def watch_round(settings, watcher, proxy):
         time.sleep(RECHECK_AFTER)  # (one slow answer isn't an outage)
         connect, names = direct_check()
         direct = connect and names
-    pi = proxy_check(proxy) if (not direct or watcher.on_pi or force) else True
+    pi, pi_why = proxy_diagnose(proxy) if (not direct or watcher.on_pi or force) else (True, "")
     change = watcher.step(direct, pi, force)
     why = "ok" if direct else ("names don't resolve (DNS)" if connect else "new connections fail")
     if change == "pi":
         use_pi(settings, proxy)
-        log(f"Test from the host window: new connections now go through the Pi ({proxy})." if force else
+        log(f"Forced from the host window: new connections now go through the Pi ({proxy})." if force else
             f"This PC's internet: {why}. New connections now go through the Pi ({proxy}).")
     elif change == "direct":
         use_direct(settings)
-        log("The test is over: back to direct." if watcher.test_ended else
+        log("No longer forced: back to direct." if watcher.test_ended else
             "This PC's internet works again: back to direct." if direct else
             "The Pi's proxy stopped answering: back to direct.")
     report = {"direct": "up" if direct else "down", "why": why, "viaPi": watcher.on_pi, "pi": pi,
-              "proxy": proxy, "forced": force}
+              "proxy": proxy, "forced": force, "piWhy": pi_why}
     if report != _last_report[0]:
         if force and not pi:
-            log(f"Test from the host window: the Pi's proxy ({proxy}) isn't answering.")
+            log(f"Forced from the host window, but the Pi's proxy ({proxy}) isn't answering: {pi_why}.")
         if not direct and not pi and not watcher.on_pi:
-            log(f"This PC's internet: {why}, and the Pi's proxy isn't answering either.")
+            log(f"This PC's internet: {why}, and the Pi's proxy isn't answering either: {pi_why}.")
         _last_report[0] = report
     write_json(STATE_FILE, dict(report, at=time.time()))
     return proxy
@@ -413,7 +490,18 @@ def main(argv):
         print("New connections from this PC:", "work" if connect else "FAIL")
         print("Name lookups (DNS):", "work" if names else "FAIL")
         if proxy:
-            print("The Pi's proxy:", "works" if proxy_check(proxy) else "NOT answering")
+            ok, why = proxy_diagnose(proxy)
+            print("The Pi's proxy:", "works" if ok else "NOT answering: " + why)
+            print("This PC's address (the Pi's proxy allows it by address):",
+                  local_address(proxy.split(":")[0]) or "unknown")
+        state = read_json(STATE_FILE, {})
+        try:
+            running = time.time() - float(state.get("at", 0)) < 30
+        except (AttributeError, TypeError, ValueError):
+            running = False
+        print("Watcher:", "turned off in the host window" if turned_off() else "running" if running else
+              "NOT running (Turn the Pi backup on in the host window starts it)")
+        print("Forced through the Pi (host window):", "yes" if forced() else "no")
         print("Using the Pi right now:", "yes" if os.path.exists(SAVED_FILE) else "no")
         print("Log:", LOG_FILE)
         return 0

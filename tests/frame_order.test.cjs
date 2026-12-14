@@ -87,3 +87,32 @@ test('the wait stays between 40 and 160 ms', () => {
   assert.equal(receiver(500).context.hwWaitMs(), 160);
   assert.equal(receiver(null).context.hwWaitMs(), 120, 'no round trip measured yet: 60 ms assumed');
 });
+
+// [2026.12.14] resends that keep coming too late: stop waiting (the picture froze, then jumped)
+test('when 3 of 4 waits run out, frames are decoded at once for 30 s', () => {
+  const r = receiver(20);
+  r.feed(0, {idr: true});
+  let n = 1;
+  for (let i = 0; i < 4; i++) {   // a gap each time, never filled
+    n++; r.feed(n); r.runTimers(); n++;
+  }
+  assert.equal(r.state.pauses, 1);
+  const before = r.decoded().length;
+  n += 2; r.feed(n);              // another gap: no wait now
+  assert.equal(r.decoded().length, before + 1);
+  assert.equal(r.state.hold, null);
+  r.context.clock += 30001;
+  n += 2; r.feed(n);              // 30 s later: waits again
+  assert.equal(r.decoded().length, before + 1);
+  assert.ok(r.state.hold);
+});
+
+test('waits that pay off keep going', () => {
+  const r = receiver(20);
+  r.feed(0, {idr: true});
+  let n = 0;
+  for (let i = 0; i < 6; i++) { r.feed(n + 2); r.feed(n + 1); n += 2; }
+  assert.equal(r.state.resent, 6);
+  assert.ok(!r.state.pauses);
+  assert.deepEqual(r.decoded(), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+});

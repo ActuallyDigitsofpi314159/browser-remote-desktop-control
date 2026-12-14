@@ -75,6 +75,15 @@ class Decisions(unittest.TestCase):
         self.assertIsNone(w.step(True, False, True))
         self.assertFalse(w.on_pi)
 
+    def test_forced_but_the_pi_stops_answering(self):
+        # [2026.12.14] forcing lasts until pressed again: the Pi going away mustn't cut the internet
+        w = pi.Watcher()
+        self.assertEqual(w.step(True, True, True), "pi")
+        self.assertEqual(w.step(True, False, True), "direct")
+        self.assertIsNone(w.step(True, False, True))
+        self.assertEqual(w.step(True, True, True), "pi", "and back when it answers again")
+        self.assertIsNone(w.step(False, False, True), "the PC's own internet is down too: stays")
+
     def test_test_ends_during_a_real_outage(self):
         w = pi.Watcher()
         w.step(True, True, True)
@@ -91,15 +100,59 @@ class Forced(unittest.TestCase):
     def tearDown(self):
         pi.FORCE_FILE = self.old
 
-    def test_on_off_and_15_minutes_at_most(self):
+    def test_on_until_pressed_again(self):
+        # [2026.12.14] "Force through the Pi now" has no time limit
         self.assertFalse(pi.forced())
         pi.set_forced(True, now=1000)
+        self.assertTrue(pi.forced(now=1000 + 24 * 3600))
+        pi.set_forced(False)
+        self.assertFalse(pi.forced())
+
+    def test_an_old_15_minute_test(self):
+        pi.write_json(pi.FORCE_FILE, {"until": 1000 + 15 * 60})
         self.assertTrue(pi.forced(now=1000 + 14 * 60))
         self.assertFalse(pi.forced(now=1000 + 16 * 60))
         self.assertFalse(os.path.exists(pi.FORCE_FILE), "an old test is tidied away")
-        pi.set_forced(True)
-        pi.set_forced(False)
-        self.assertFalse(pi.forced())
+
+
+class TurnedOff(unittest.TestCase):
+    """[2026.12.14] "Turn the Pi backup off" in the host window."""
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.old = pi.OFF_FILE, pi.STATE_FILE, pi.log, pi.single_instance
+        pi.OFF_FILE = os.path.join(self.dir, "backup-off.json")
+        pi.STATE_FILE = os.path.join(self.dir, "internet.json")
+        self.logged = []
+        pi.log = self.logged.append
+
+    def tearDown(self):
+        pi.OFF_FILE, pi.STATE_FILE, pi.log, pi.single_instance = self.old
+
+    def test_off_doesnt_start(self):
+        pi.set_turned_off(True)
+        pi.single_instance = lambda: self.fail("it shouldn't get this far")
+        self.assertEqual(pi.watch(), 0)
+        self.assertIn("turned off", self.logged[-1])
+        pi.set_turned_off(False)
+        self.assertFalse(pi.turned_off())
+
+    def test_off_while_watching_goes_direct_and_stops(self):
+        rounds = []
+        settings = FakeSettings()
+        old = pi.watch_round, pi.time.sleep, pi.load_proxy, pi.WindowsProxy, pi.use_direct
+        directs = []
+        try:
+            pi.single_instance = lambda: True
+            pi.load_proxy, pi.WindowsProxy = (lambda: "192.168.1.40:3128"), (lambda: settings)
+            pi.watch_round = lambda s, w, p: rounds.append(1) or p
+            pi.time.sleep = lambda s: pi.set_turned_off(True)
+            pi.use_direct = directs.append
+            self.assertEqual(pi.watch(), 0)
+        finally:
+            pi.watch_round, pi.time.sleep, pi.load_proxy, pi.WindowsProxy, pi.use_direct = old
+        self.assertEqual(len(rounds), 1)
+        self.assertEqual(directs, [settings], "Windows' proxy setting goes back")
+        self.assertIn("Turned off", self.logged[-1])
 
 
 class Rounds(unittest.TestCase):
@@ -172,6 +225,21 @@ class ProxyCheck(unittest.TestCase):
     def test_a_working_proxy_answers_connect_with_200(self):
         self.assertTrue(pi.proxy_check(self.serve(b"HTTP/1.0 200 Connection established\r\n\r\n")))
         self.assertFalse(pi.proxy_check(self.serve(b"HTTP/1.0 403 Access denied\r\n\r\n")))
+
+    def test_the_reason_is_given(self):
+        # [2026.12.14] status says why the Pi isn't answering
+        ok, why = pi.proxy_diagnose(self.serve(b"HTTP/1.0 403 Access denied\r\n\r\n"))
+        self.assertFalse(ok)
+        self.assertIn("isn't on the proxy's list", why)
+        self.assertIn("127.0.0.1", why, "this PC's address")
+        self.assertIn("internet either", pi.proxy_diagnose(self.serve(b"HTTP/1.0 503 Service unavailable\r\n\r\n"))[1])
+        self.assertIn("hung up", pi.proxy_diagnose(self.serve(b""))[1])
+        self.assertEqual(pi.proxy_diagnose(self.serve(b"HTTP/1.0 200 Connection established\r\n\r\n")), (True, ""))
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        port = server.getsockname()[1]
+        server.close()
+        self.assertIn("isn't running", pi.proxy_diagnose("127.0.0.1:%d" % port, timeout=1)[1])
 
     def test_nothing_listening(self):
         server = socket.socket()

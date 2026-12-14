@@ -11,6 +11,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -563,6 +564,32 @@ class OneWindow(unittest.TestCase):
         self.assertIn("THROUGH THE PI", line())
         state.write_text(json.dumps({"direct": "down", "viaPi": True, "at": 900}))
         self.assertIn("isn't running", line(), "an old state file isn't trusted")
+        self.assertIn("Turn the Pi backup on", line())
+        # [2026.12.14] forced, and why the Pi isn't answering
+        state.write_text(json.dumps({"direct": "up", "viaPi": True, "forced": True, "at": 995}))
+        self.assertIn("THROUGH THE PI (forced)", line())
+        state.write_text(json.dumps({"direct": "up", "viaPi": False, "forced": True, "pi": False,
+                                     "piWhy": "no answer from 192.168.1.40", "at": 995}))
+        self.assertIn("isn't answering: no answer from 192.168.1.40", line())
+        (folder / "backup-off.json").write_text("{}")
+        self.assertIn("turned off", line())
+
+    def test_internet_backup_buttons(self):
+        # [2026.12.14] Turn the Pi backup on/off, Force through the Pi now
+        folder = Path(tempfile.mkdtemp())
+        started = []
+        rh.internet_backup(True, folder, start=lambda: started.append(1))
+        self.assertEqual(started, [1], "on starts the watcher")
+        (folder / "internet.json").write_text(json.dumps({"at": time.time()}))
+        rh.internet_backup(True, folder, start=lambda: started.append(1))
+        self.assertEqual(started, [1], "not a second one while it runs")
+        rh.internet_force(True, folder)
+        self.assertTrue(rh.internet_force(None, folder))
+        rh.internet_backup(False, folder)
+        self.assertTrue((folder / "backup-off.json").exists())
+        self.assertFalse(rh.internet_force(None, folder), "off stops forcing too")
+        rh.internet_backup(True, folder, start=lambda: started.append(1))
+        self.assertFalse((folder / "backup-off.json").exists())
 
     def test_restart_command_waits_for_the_port(self):
         command = rh.restart_command(["--x", "--wait-for-host"], executable="python3")

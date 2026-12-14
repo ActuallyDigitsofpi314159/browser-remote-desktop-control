@@ -38,7 +38,7 @@ except ImportError:  # Older checkouts without the display manager.
 HOST = "127.0.0.1"
 BIND_HOST = os.environ.get("DK_BIND_HOST", HOST)
 PORT = 8765
-BUILD_VERSION = "2026.12.09.2"
+BUILD_VERSION = "2026.12.14.1"
 IS_MAC = sys.platform == "darwin"
 
 
@@ -3421,25 +3421,67 @@ def internet_state_dir():
     return Path(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")) / "DKRemote"
 
 
-def internet_test(on=None):
-    """[2026.12.09] The "Test the Pi backup" button: on=True starts it (the watcher, pi_internet.py,
-    then sends new connections through the Pi for up to 15 minutes), False stops it, None says
-    whether it's on."""
-    force = internet_state_dir() / "force-pi.json"
+def internet_force(on=None, folder=None):
+    """[2026.12.14] The "Force through the Pi now" button: on=True sends new connections through
+    the Pi even while this PC's own internet works, until pressed again (the watcher,
+    pi_internet.py, does it); False stops; None says whether it's on. (It replaces 2026.12.09's
+    15-minute "Test the Pi backup".)"""
+    force = Path(folder or internet_state_dir()) / "force-pi.json"
     if on is None:
         try:
-            return time.time() < float(json.loads(force.read_text(encoding="utf-8")).get("until", 0))
+            data = json.loads(force.read_text(encoding="utf-8"))
+            return data.get("on") is True or time.time() < float(data.get("until", 0))
         except (OSError, ValueError, TypeError, AttributeError):
             return False
     if on:
         force.parent.mkdir(parents=True, exist_ok=True)
-        force.write_text(json.dumps({"until": time.time() + 15 * 60}), encoding="utf-8")
+        force.write_text(json.dumps({"on": True, "since": time.time()}), encoding="utf-8")
     else:
         try:
             force.unlink()
         except OSError:
             pass
     return on
+
+
+def internet_watcher_running(folder=None, now=None):
+    """The watcher writes internet.json every 5 seconds."""
+    try:
+        data = json.loads((Path(folder or internet_state_dir()) / "internet.json").read_text(encoding="utf-8"))
+        return (now or time.time()) - float(data.get("at", 0)) < 30
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def internet_backup(on, folder=None, start=None):
+    """[2026.12.14] "Turn the Pi backup on/off" (in place of running pi_internet.py by hand).
+    On: starts the watcher (it also starts at sign-in). Off: the watcher puts Windows' proxy
+    setting back and stops within 5 seconds, and doesn't start at sign-in until turned on again."""
+    folder = Path(folder or internet_state_dir())
+    off_file = folder / "backup-off.json"
+    if not on:
+        internet_force(False, folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        off_file.write_text(json.dumps({"since": time.time()}), encoding="utf-8")
+        return
+    try:
+        off_file.unlink()
+    except OSError:
+        pass
+    if internet_watcher_running(folder):
+        return
+    (start or start_internet_watcher)()
+
+
+def start_internet_watcher():
+    executable = sys.executable
+    if os.name == "nt" and executable.lower().endswith("python.exe"):
+        windowed = executable[:-len("python.exe")] + "pythonw.exe"
+        if os.path.exists(windowed):
+            executable = windowed
+    flags = 0x00000008 | subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0  # DETACHED_PROCESS
+    subprocess.Popen([executable, str(BASE / "pi_internet.py"), "watch"], cwd=BASE, creationflags=flags,
+                     close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def internet_route_text(now=None, state_path=None, config_path=None):
@@ -3450,22 +3492,25 @@ def internet_route_text(now=None, state_path=None, config_path=None):
     if not Path(config_path).exists():
         return "Internet: direct (no backup through the Pi; setup_pi_relay.ps1 sets one up)"
     state_path = state_path or internet_state_dir() / "internet.json"
+    if (Path(state_path).parent / "backup-off.json").exists():
+        return "Internet: direct. The Pi backup is turned off."
     try:
         data = json.loads(Path(state_path).read_text(encoding="utf-8"))
         fresh = (now or time.time()) - float(data.get("at", 0)) < 30
     except (OSError, ValueError, TypeError, AttributeError):
         data, fresh = {}, False
     if not fresh:
-        return ("Internet: direct. The Pi backup watcher isn't running (it starts at sign-in; "
-                "or run: .venv\\Scripts\\python.exe pi_internet.py watch)")
+        return "Internet: direct. The Pi backup isn't running: Turn the Pi backup on starts it."
+    why_pi = f": {data['piWhy']}" if data.get("piWhy") else ""
     if data.get("forced"):
-        return ("Internet: THROUGH THE PI (test). Open a website to try it; Stop the test goes back."
-                if data.get("viaPi") else "Internet: test on, but the Pi's proxy isn't answering")
+        return ("Internet: THROUGH THE PI (forced). Stop forcing goes back to direct."
+                if data.get("viaPi") else "Internet: forced through the Pi, but the Pi's proxy isn't answering" + why_pi)
     if data.get("viaPi"):
         return f"Internet: THROUGH THE PI (backup). This PC's own connection: {data.get('why') or 'down'}."
     if data.get("direct") == "up":
         return "Internet: direct  \u2022  backup through the Pi on standby"
-    return f"Internet: this PC's connection is down ({data.get('why') or 'no connections'}), and the Pi isn't answering either"
+    return (f"Internet: this PC's connection is down ({data.get('why') or 'no connections'}), "
+            "and the Pi isn't answering either" + why_pi)
 
 
 def git_exe():
@@ -3587,17 +3632,47 @@ def desktop_gui():
     if not IS_MAC:
         internet_label = ttk.Label(root, textvariable=internet, wraplength=490)
         internet_label.pack(anchor="w", pady=(0, 4))
-        # [2026.12.09] try the backup without waiting for an outage (15 minutes at most)
-        internet_test_button = ttk.Button(root, command=lambda: (internet_test(not internet_test()),
-                                                                 internet_test_label(), internet.set(internet_route_text())))
+        # [2026.12.14] turn the backup on/off, and force through the Pi even while this PC's
+        # internet works (until pressed again)
+        internet_buttons = ttk.Frame(root)
+        internet_starting = [0.0]
+
+        def internet_on():
+            return (not (internet_state_dir() / "backup-off.json").exists()
+                    and (internet_watcher_running() or time.time() < internet_starting[0]))
+
+        def press_backup():
+            turn_on = not internet_on()
+            try:
+                internet_backup(turn_on)
+                internet_starting[0] = time.time() + 15 if turn_on else 0.0
+            except Exception as exc:
+                status.set("Could not start the Pi backup: " + str(exc))
+            internet_test_label()
+            internet.set(internet_route_text())
+
+        def press_force():
+            on = not internet_force()
+            if on and not internet_on():
+                press_backup()
+            internet_force(on)
+            internet_test_label()
+            internet.set(internet_route_text())
+
+        internet_backup_button = ttk.Button(internet_buttons, command=press_backup)
+        internet_force_button = ttk.Button(internet_buttons, command=press_force)
 
         def internet_test_label():
-            internet_test_button.configure(text="Stop the test (back to direct)" if internet_test()
-                                           else "Test the Pi backup (15 minutes)")
+            internet_backup_button.configure(text="Turn the Pi backup off" if internet_on() else "Turn the Pi backup on")
+            internet_force_button.configure(text="Stop forcing (back to direct)" if internet_force()
+                                            else "Force through the Pi now")
 
         internet_test_label()
         if (BASE / "pi_internet.json").exists():
-            internet_test_button.pack(fill="x", pady=(0, 12))
+            internet_buttons.pack(fill="x", pady=(0, 12))
+            internet_buttons.columnconfigure((0, 1), weight=1)
+            internet_backup_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+            internet_force_button.grid(row=0, column=1, sticky="ew", padx=(4, 0))
     elevated = is_admin()
     permission_text = ("Input: grant Terminal/Python Accessibility in macOS Privacy & Security" if IS_MAC else
                        "Input: administrator — Task Manager and elevated games supported" if elevated else
