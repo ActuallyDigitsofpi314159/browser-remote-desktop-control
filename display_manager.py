@@ -1195,6 +1195,57 @@ def watch_hotkey(manager):
             threading.Thread(target=toggle_away, daemon=True).start()
 
 
+# [2026.12.15.1] The Pi's backup tunnel connector reaches DK Remote on port 8765, and a
+# firewall rule ("DK Remote (Pi relay)", made by setup_pi_relay.ps1) lets only the Pi in.
+# When the Pi moves (DK Remote learns its new address from the party server and writes it
+# to remote_turn.json), the rule must follow, or remote.* answers "Bad gateway" while this
+# PC's internet is down. Changing a firewall rule needs an administrator: this manager is
+# one (the sign-in task runs it with the highest privileges), so it keeps the rule in step.
+PI_RULE = "DK Remote (Pi relay)"
+FIREWALL_EVERY = 300
+
+
+def pi_address(path=None):
+    """The Pi's home address, from remote_turn.json's piTurn ("" if none)."""
+    path = Path(path) if path else Path(__file__).resolve().parent / "remote_turn.json"
+    try:
+        url = json.loads(path.read_text(encoding="utf-8-sig"))["piTurn"]["urls"][0]
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return ""
+    parts = url.split(":")
+    host = parts[1] if len(parts) > 2 else ""
+    octets = host.split(".")
+    return host if len(octets) == 4 and all(o.isdigit() and int(o) < 256 for o in octets) else ""
+
+
+def firewall_script(host):
+    return ("$r = Get-NetFirewallRule -DisplayName '" + PI_RULE + "' -ErrorAction SilentlyContinue; "
+            "if ($r) { $a = @(($r | Get-NetFirewallAddressFilter).RemoteAddress); "
+            "if (-not ($a.Count -eq 1 -and $a[0] -eq '" + host + "')) { "
+            "$r | Set-NetFirewallRule -RemoteAddress '" + host + "'; 'changed ' + ($a -join ',') } }")
+
+
+def sync_pi_firewall(run=None, path=None):
+    """Point the rule at the Pi's address in remote_turn.json (only if the rule exists)."""
+    host = pi_address(path)
+    if not host or os.name != "nt" and run is None:
+        return False
+    command = ["powershell", "-NoProfile", "-NonInteractive", "-Command", firewall_script(host)]
+    try:
+        if run:
+            out = run(command)
+        else:
+            out = subprocess.run(command, capture_output=True, text=True, timeout=60,
+                                 creationflags=0x08000000).stdout  # (CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log("Couldn't check the Pi's firewall rule:", exc)
+        return False
+    if "changed" in (out or ""):
+        log(f"Firewall: '{PI_RULE}' now lets in the Pi at {host} (was {out.strip()[8:] or 'none'}).")
+        return True
+    return False
+
+
 def serve():
     config = load_config()
     manager = DisplayManager(WindowsBackend(config), config=config)
@@ -1215,12 +1266,19 @@ def serve():
     manager.recover()
 
     def ticker():
+        last_firewall = 0.0
         while True:
             time.sleep(TICK_SECONDS)
             try:
                 manager.tick()
             except Exception as exc:
                 log("Background check failed:", exc)
+            if time.monotonic() - last_firewall >= FIREWALL_EVERY:
+                last_firewall = time.monotonic()
+                try:
+                    sync_pi_firewall()
+                except Exception as exc:
+                    log("Firewall check failed:", exc)
 
     threading.Thread(target=ticker, name="display ticker", daemon=True).start()
     if config.get("hotkey", True):

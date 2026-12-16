@@ -196,6 +196,8 @@ Video normally goes straight between the two devices. Some networks can't link d
 - **Security:** receivers only get short-lived logins; the API token stays on the PC.
 - **Shared allowance:** the free 1,000 GB covers the whole Cloudflare account. If other apps on the same account use TURN (with their own budget limits), use a separate account for DK Remote.
 
+**The D&K party server's Cloudflare relay** (no setup): when the PC has the Pi relay (`piTurn` in `remote_turn.json`) and no Cloudflare key or relay of its own for receivers, DK Remote asks the D&K party server on the Pi for the receivers' relay logins instead. Each request is signed with the Pi relay's secret, so only this PC can get them. The party server gives DK Remote its own share of the account's free traffic: 20 GB a day and 200 GB in any 30 days (about 2–4 hours a day of relayed video); past that, only DK Remote's relay stops for the day. Its answer also says the Pi's home address, so DK Remote follows the Pi when it moves (the video relay and the internet backup, as `pi_moved.ps1` does, and the display manager points the `DK Remote (Pi relay)` firewall rule at it), and whether the Pi can reach this PC's port 8765; if it can't, the host's log says so (a `[backup]` line with the command that fixes it). Put `"partyTurn": false` in `remote_turn.json` to turn it off.
+
 Both relays can be on at once. The host window's **TURN relay** line shows what is set up, and **Diagnostics → Connection path** shows `relay` when a stream uses one. Any TURN server works for receivers: put `{"iceServers": [{"urls": ["turn:turn.example.com:3478"], "username": "…", "credential": "…"}]}` in `remote_turn.json`.
 
 ## Latency and picture quality

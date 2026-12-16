@@ -385,5 +385,24 @@ class PhoneModes(unittest.TestCase):
         self.assertEqual(text.count("<resolution>"), 5)
 
 
+
+class PiFirewall(unittest.TestCase):
+    """[2026.12.15.1] The Pi's firewall rule follows its address in remote_turn.json."""
+
+    def test_the_rule_follows_the_pi(self):
+        path = Path(tempfile.mkdtemp()) / "remote_turn.json"
+        self.assertEqual(dm.pi_address(path), "")
+        path.write_text(json.dumps({"piTurn": {"urls": ["turn:192.168.4.44:3490?transport=udp"], "secret": "x"}}))
+        self.assertEqual(dm.pi_address(path), "192.168.4.44")
+        ran = []
+        self.assertTrue(dm.sync_pi_firewall(run=lambda cmd: ran.append(cmd) or "changed 192.168.5.161\n", path=path))
+        script = ran[0][-1]
+        self.assertIn("-DisplayName 'DK Remote (Pi relay)'", script)
+        self.assertIn("Set-NetFirewallRule -RemoteAddress '192.168.4.44'", script)
+        self.assertFalse(dm.sync_pi_firewall(run=lambda cmd: "", path=path), "already right")
+        path.write_text(json.dumps({"piTurn": {"urls": ["turn:pi.local:3490"], "secret": "x"}}))
+        self.assertFalse(dm.sync_pi_firewall(run=lambda cmd: self.fail("not an address"), path=path))
+
+
 if __name__ == "__main__":
     unittest.main()

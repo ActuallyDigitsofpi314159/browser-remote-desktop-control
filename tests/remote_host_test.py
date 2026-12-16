@@ -792,10 +792,88 @@ class PiRelay(unittest.TestCase):
             rh.load_turn_config()
 
     def test_a_pi_relay_alone_is_for_the_host_only(self):
-        self.write({"piTurn": {"urls": ["turn:192.168.1.30:3490?transport=udp"], "secret": self.SECRET}})
+        self.write({"piTurn": {"urls": ["turn:192.168.1.30:3490?transport=udp"], "secret": self.SECRET},
+                    "partyTurn": False})
         self.assertFalse(rh.turn_configured(), "receivers can't reach a home-only relay")
         servers, relay = asyncio.run(rh.current_ice_servers())
         self.assertEqual((servers, relay), (rh.STUN_SERVERS, False))
+
+    # [2026.12.15.1] the receiver's relay from the D&K party server
+    def test_with_a_pi_relay_receivers_get_the_party_servers_relay(self):
+        self.write({"piTurn": {"urls": ["turn:192.168.1.30:3490?transport=udp"], "secret": self.SECRET}})
+        config = rh.load_turn_config()
+        self.assertEqual(config["party"], {"url": rh.PARTY_TURN_URL, "secret": self.SECRET})
+        self.assertTrue(rh.turn_configured())
+        self.assertIn("from the D&K party server", rh.turn_summary())
+        self.write({"piTurn": {"urls": ["turn:192.168.1.30:3490?transport=udp"], "secret": self.SECRET},
+                    "cloudflareKeyId": "a" * 32, "cloudflareApiToken": "t"})
+        self.assertNotIn("party", rh.load_turn_config(), "its own Cloudflare key wins")
+
+    def test_party_requests_are_signed_with_the_pi_relays_secret(self):
+        import hashlib, hmac
+        seen = {}
+
+        class Reply:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return json.dumps({"iceServers": [{"urls": ["turn:turn.cloudflare.com:3478?transport=udp",
+                                                            "turn:turn.cloudflare.com:53"],
+                                                   "username": "u", "credential": "c"}],
+                                   "pi": "192.168.4.44", "reach": True, "ttl": 43200}).encode()
+
+        def opener(request, timeout):
+            seen["url"], seen["body"] = request.full_url, json.loads(request.data)
+            return Reply()
+
+        party = {"url": rh.PARTY_TURN_URL, "secret": self.SECRET}
+        servers, data, lan = rh.fetch_party_ice(party, "", opener=opener, now=1000)
+        self.assertEqual(seen["url"], rh.PARTY_TURN_URL)
+        self.assertEqual(seen["body"], {"t": 1000, "sig": hmac.new(self.SECRET.encode(), b"dk-remote-turn:1000",
+                                                                  hashlib.sha256).hexdigest()})
+        self.assertEqual(servers, [{"urls": ["turn:turn.cloudflare.com:3478?transport=udp"],
+                                    "username": "u", "credential": "c"}])
+        self.assertEqual((data["pi"], data["reach"]), ("192.168.4.44", True))
+
+    def test_party_logins_are_kept_and_the_pi_is_followed(self):
+        self.write({"piTurn": {"urls": ["turn:192.168.5.161:3490?transport=udp"], "secret": self.SECRET}})
+        internet = rh.TURN_FILE.parent / "pi_internet.json"
+        internet.write_text(json.dumps({"proxy": "192.168.5.161:3128"}))
+        asked = []
+        saved_fetch = rh.fetch_party_ice
+
+        def fetch(party, pi_host, **kw):
+            asked.append(pi_host)
+            return ([{"urls": ["turn:t:3478"], "username": "u", "credential": "c"}],
+                    {"pi": "192.168.4.44", "reach": False, "ttl": 43200}, "192.168.4.67")
+
+        rh.fetch_party_ice = fetch
+        rh.pi_turn_answers = lambda url: url == "turn:192.168.4.44:3490?transport=udp"
+        saved_follow = rh.follow_pi
+        rh.follow_pi = lambda host, config: saved_follow(host, config, internet_file=internet)
+        rh.PARTY_STATE.update(note="", until=0.0, servers=None, failed=0.0)
+        try:
+            servers, relay = asyncio.run(rh.current_ice_servers())
+            self.assertTrue(relay)
+            self.assertEqual(servers[-1]["username"], "u")
+            self.assertEqual(servers[0], rh.STUN_SERVERS[0])
+            self.assertEqual(asked, ["192.168.5.161"])
+            self.assertEqual(json.loads(rh.TURN_FILE.read_text())["piTurn"]["urls"],
+                             ["turn:192.168.4.44:3490?transport=udp"], "the Pi moved")
+            self.assertEqual(json.loads(internet.read_text())["proxy"], "192.168.4.44:3128")
+            self.assertIn("pi_moved.ps1 -Address 192.168.4.44", rh.PARTY_STATE["note"], "it can't reach this PC")
+            asyncio.run(rh.current_ice_servers())
+            self.assertEqual(len(asked), 1, "kept until an hour before it ends")
+            # a Pi that doesn't answer at the new address: nothing changes
+            self.assertFalse(saved_follow("192.168.9.9", rh.load_turn_config(), internet_file=internet))
+            self.assertEqual(json.loads(internet.read_text())["proxy"], "192.168.4.44:3128")
+        finally:
+            rh.fetch_party_ice, rh.follow_pi = saved_fetch, saved_follow
+            rh.PARTY_STATE.update(note="", until=0.0, servers=None, failed=0.0)
 
     def test_logins_match_coturn_shared_secret_auth(self):
         import base64, hashlib, hmac

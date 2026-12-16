@@ -38,7 +38,7 @@ except ImportError:  # Older checkouts without the display manager.
 HOST = "127.0.0.1"
 BIND_HOST = os.environ.get("DK_BIND_HOST", HOST)
 PORT = 8765
-BUILD_VERSION = "2026.12.14.1"
+BUILD_VERSION = "2026.12.15.1"
 IS_MAC = sys.platform == "darwin"
 
 
@@ -2674,6 +2674,9 @@ def load_turn_config():
     For this host (setup_pi_relay.ps1 writes it): a relay on a Pi at home that
     this PC reaches over the home network, so video can go PC -> Pi -> receiver.
       {"piTurn": {"urls": ["turn:192.168.1.30:3490?transport=udp"], "secret": "..."}}
+    [2026.12.15.1] With piTurn and no relay of its own for receivers, the receiver's
+    relay logins come from the D&K party server's Cloudflare relay ("party"), signed
+    with the Pi relay's secret. "partyTurn": false turns that off; a URL changes it.
     """
     try:
         saved = json.loads(TURN_FILE.read_text(encoding="utf-8-sig"))
@@ -2701,6 +2704,10 @@ def load_turn_config():
         if not urls or not isinstance(secret, str) or not re.fullmatch(r"[0-9a-f]{32,128}", secret):
             raise ValueError(f"{TURN_FILE.name}: piTurn needs a turn: address and its secret")
         config["pi"] = {"urls": urls[:1], "secret": secret}
+        party = saved.get("partyTurn", True)
+        if party is not False and "cloudflare" not in config and "static" not in config:
+            url = party if isinstance(party, str) and re.match(r"^https://[\w.-]+(:\d+)?/", party) else PARTY_TURN_URL
+            config["party"] = {"url": url, "secret": secret}
     if not config:
         raise ValueError(f"{TURN_FILE.name} has no cloudflareKeyId, iceServers or piTurn")
     return config
@@ -2731,7 +2738,7 @@ def turn_configured():
         config = load_turn_config()
     except ValueError:
         return False
-    return bool(config and ("cloudflare" in config or "static" in config))
+    return bool(config and ("cloudflare" in config or "static" in config or "party" in config))
 
 
 def pi_turn_login(pi, now=None, ttl=TURN_TTL):
@@ -2818,9 +2825,11 @@ def turn_summary():
         parts.append("Cloudflare TURN for receivers")
     elif "static" in config:
         parts.append("custom TURN server for receivers")
+    elif "party" in config:
+        parts.append("Cloudflare TURN for receivers (from the D&K party server)")
     if "pi" in config:
         parts.append("Pi relay " + config["pi"]["urls"][0].split(":")[1] + " for this PC")
-    return " + ".join(parts)
+    return " + ".join(parts) + (" | " + PARTY_STATE["note"] if PARTY_STATE.get("note") else "")
 
 
 def fetch_cloudflare_ice(key_id, token, ttl=TURN_TTL, opener=None):
@@ -2837,12 +2846,114 @@ def fetch_cloudflare_ice(key_id, token, ttl=TURN_TTL, opener=None):
     return servers
 
 
+# [2026.12.15.1] The receiver's relay from the D&K party server (its Cloudflare relay):
+# only this PC can get logins there, because each request is signed with the Pi relay's
+# secret. It has its own share (20 GB a day, 200 GB in 30 days); past that the answer
+# has no servers and says why. The answer also gives the Pi's home address (the host
+# follows the Pi when it moves) and whether the Pi can reach this PC's port 8765 (the
+# Pi's backup connector needs that when this PC's internet is down).
+PARTY_TURN_URL = "https://party.digitsandkineto.com/api/dkremote/turn"
+PARTY_STATE = {"note": "", "until": 0.0, "servers": None, "failed": 0.0}
+
+
+def lan_address_towards(host):
+    """This PC's home-network address on the way to host (no packet is sent)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect((host, 9))
+            return probe.getsockname()[0]
+    except OSError:
+        return ""
+
+
+def fetch_party_ice(party, pi_host="", opener=None, now=None):
+    import urllib.request
+    t = int(now or time.time())
+    sig = hmac.new(party["secret"].encode(), f"dk-remote-turn:{t}".encode(), hashlib.sha256).hexdigest()
+    body = {"t": t, "sig": sig}
+    lan = lan_address_towards(pi_host) if pi_host else ""
+    if lan:
+        body["lan"] = lan
+    request = urllib.request.Request(party["url"], data=json.dumps(body).encode(), method="POST",
+                                     headers={"Content-Type": "application/json", "User-Agent": "DK-Remote"})
+    with (opener or urllib.request.urlopen)(request, timeout=10) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    if not isinstance(data, dict):
+        raise RuntimeError("the party server's answer wasn't understood")
+    servers = clean_ice_servers(data.get("iceServers"))
+    return servers, data, lan
+
+
+def follow_pi(new_host, config, probe=None, turn_file=None, internet_file=None):
+    """The party server runs on the Pi: if it says the Pi's address changed and the relay
+    answers there, point remote_turn.json (and the internet backup) at it, as pi_moved.ps1
+    does. (The firewall rule follows in the display manager, which runs as administrator.)"""
+    pi = (config or {}).get("pi")
+    match = re.match(r"^turn:([\w.-]+):(\d+)(.*)$", pi["urls"][0]) if pi else None
+    if not match or not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", str(new_host or "")) or match.group(1) == new_host:
+        return False
+    new_url = f"turn:{new_host}:{match.group(2)}{match.group(3)}"
+    if not (probe or pi_turn_answers)(new_url):
+        print(f"[turn] The party server says the Pi is at {new_host} now, but its relay doesn't answer there.")
+        return False
+    turn_file = turn_file or TURN_FILE
+    saved = json.loads(Path(turn_file).read_text(encoding="utf-8-sig"))
+    saved["piTurn"]["urls"] = [new_url]
+    Path(turn_file).write_text(json.dumps(saved, separators=(",", ":")), encoding="ascii")
+    internet_file = Path(internet_file or BASE / "pi_internet.json")
+    try:
+        net = json.loads(internet_file.read_text(encoding="utf-8-sig"))
+        port = (re.search(r":(\d+)$", str(net.get("proxy", ""))) or [None, "3128"])[1]
+        net["proxy"] = f"{new_host}:{port}"
+        internet_file.write_text(json.dumps(net, separators=(",", ":")), encoding="ascii")
+    except (OSError, ValueError, AttributeError):
+        pass
+    PI_TURN_CHECK.update(at=0.0, ok=False, url=None)
+    print(f"[turn] The Pi moved: {match.group(1)} -> {new_host} (video relay and internet backup updated).")
+    return True
+
+
+def party_ice_servers(config):
+    """The party server's relay logins, kept until an hour before they end."""
+    now = time.time()
+    if PARTY_STATE["servers"] is not None and now < PARTY_STATE["until"]:
+        return PARTY_STATE["servers"]
+    if now - PARTY_STATE["failed"] < 120:
+        return PARTY_STATE["servers"] or []
+    pi = config.get("pi") or {}
+    pi_host = (re.match(r"^turn:([\w.-]+):", pi["urls"][0]) or [None, ""])[1] if pi.get("urls") else ""
+    try:
+        servers, data, lan = fetch_party_ice(config["party"], pi_host)
+    except Exception as exc:
+        PARTY_STATE["failed"] = now
+        print("[turn] The D&K party server's relay isn't available:", str(exc)[:200])
+        return PARTY_STATE["servers"] or []
+    if data.get("pi") and follow_pi(data["pi"], config):
+        pi_host = data["pi"]
+        lan = lan_address_towards(pi_host)
+    note = ""
+    if data.get("reach") is False:
+        note = (f"the Pi ({pi_host}) can't reach this PC ({lan}) on port 8765, so remote.* can't use the Pi "
+                f"when this PC's internet is down: run .\\pi_moved.ps1 -Address {pi_host} in an administrator PowerShell")
+        print("[backup]", note)
+    PARTY_STATE["note"] = note
+    if not servers and data.get("why"):
+        print("[turn] No relay from the party server:", data["why"])
+    ttl = float(data.get("ttl") or 0)
+    PARTY_STATE["servers"] = servers
+    PARTY_STATE["until"] = now + (max(600.0, ttl - 3600) if servers else 600.0)
+    return servers
+
+
 async def current_ice_servers():
     config = load_turn_config()
-    if config is None or not ("static" in config or "cloudflare" in config):
+    if config is None or not ("static" in config or "cloudflare" in config or "party" in config):
         return STUN_SERVERS, False
     if "static" in config:
         return config["static"], True
+    if "party" in config:
+        servers = await asyncio.to_thread(party_ice_servers, config)
+        return (STUN_SERVERS + servers, True) if servers else (STUN_SERVERS, False)
     now = time.time()
     if TURN_CACHE["servers"] is None or TURN_CACHE["expires"] - now < 3 * 3600:
         TURN_CACHE["servers"] = await asyncio.to_thread(fetch_cloudflare_ice, *config["cloudflare"])
@@ -3848,6 +3959,9 @@ def desktop_gui():
             try:
                 await web.TCPSite(runner, BIND_HOST, PORT).start()
                 events.put(("ready", None))
+                # ([2026.12.15.1] the party server's relay asked now: the Pi's address and
+                # whether it can reach this PC are known before anyone connects)
+                loop.create_task(current_ice_servers()).add_done_callback(lambda task: task.exception())
                 await server_stop.wait()
             finally:
                 await runner.cleanup()
