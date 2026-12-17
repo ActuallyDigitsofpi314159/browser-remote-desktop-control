@@ -1001,5 +1001,78 @@ class ManagedDisplayLease(unittest.TestCase):
             rh.display_manager = saved
 
 
+class HostChecks(unittest.TestCase):
+    """[2026.12.16.1] /diag: the PC's own checks for the receiver's Check for problems."""
+
+    def run_diag(self, secret, sessions=None, turn=None, pi_up=True, internet=True):
+        saved = {name: getattr(rh, name) for name in ("select_capture_display", "load_turn_config",
+                 "current_ice_servers", "pi_turn_answers", "internet_watcher_running", "pc_internet_down", "sessions")}
+        saved_web, saved_connect = rh.web.json_response, rh.socket.create_connection
+
+        class Reach:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def connect(*args, **kwargs):
+            if not internet:
+                raise OSError("unreachable")
+            return Reach()
+
+        async def ice_servers():
+            return [], bool(turn)
+        try:
+            rh.web.json_response = lambda data, status=200, headers=None: (status, data)
+            rh.socket.create_connection = connect
+            rh.select_capture_display = lambda: {"width": 1920, "height": 1080, "name": "test"}
+            rh.load_turn_config = lambda: turn
+            rh.current_ice_servers = ice_servers
+            rh.pi_turn_answers = lambda url, timeout=0.6: pi_up
+            rh.internet_watcher_running = lambda: False
+            rh.pc_internet_down = lambda: False
+            rh.sessions = sessions or {}
+            request = types.SimpleNamespace(method="POST", headers={"X-Remote-Secret": secret})
+            return asyncio.run(rh.diag(request))
+        finally:
+            rh.web.json_response, rh.socket.create_connection = saved_web, saved_connect
+            for name, value in saved.items():
+                setattr(rh, name, value)
+
+    def test_needs_the_access_code(self):
+        status, data = self.run_diag("wrong")
+        self.assertEqual(status, 403)
+
+    def test_reports_each_check(self):
+        status, data = self.run_diag(rh.SECRET)
+        self.assertEqual(status, 200)
+        names = {c["name"]: c for c in data["checks"]}
+        self.assertEqual(data["hostBuild"], rh.BUILD_VERSION)
+        self.assertTrue(names["Capture display"]["ok"])
+        self.assertIn("1920 x 1080", names["Capture display"]["detail"])
+        self.assertIsNone(names["Streams"]["ok"])
+        self.assertIsNone(names["Pi relay (for this PC)"]["ok"])
+        self.assertTrue(names["Reach the internet from this PC"]["ok"])
+
+    def test_a_silent_pi_relay_and_no_internet_are_problems(self):
+        turn = {"pi": {"urls": ["turn:192.168.4.44:3490"]}}
+        status, data = self.run_diag(rh.SECRET, turn=turn, pi_up=False, internet=False)
+        names = {c["name"]: c for c in data["checks"]}
+        self.assertFalse(names["Pi relay (for this PC)"]["ok"])
+        self.assertIn("not answering", names["Pi relay (for this PC)"]["detail"])
+        self.assertFalse(names["Reach the internet from this PC"]["ok"])
+
+    def test_a_stream_that_is_not_connected_is_a_problem(self):
+        pc = types.SimpleNamespace(connectionState="failed", iceConnectionState="failed")
+        pipeline = types.SimpleNamespace(restarts=0, rate=None)
+        sessions = {"a": {"pc": pc, "pipeline": pipeline, "track": None, "selected": {"width": 800, "height": 600},
+                          "last_activity": time.monotonic()}}
+        status, data = self.run_diag(rh.SECRET, sessions=sessions)
+        stream = [c for c in data["checks"] if c["name"] == "Stream 1"][0]
+        self.assertFalse(stream["ok"])
+        self.assertIn("WebRTC failed", stream["detail"])
+
+
 if __name__ == "__main__":
     unittest.main()

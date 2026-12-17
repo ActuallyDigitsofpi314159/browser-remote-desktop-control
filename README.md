@@ -269,6 +269,7 @@ Set these as environment variables before starting the host (for example `$env:D
 
 ## Troubleshooting
 
+- **Not sure what's wrong:** press **Check for problems** (under **Connect**, or in the **⋮** menu while streaming). It checks each step in turn: this browser, the connection code, the host's address, the access code, the PC's own checks (FFmpeg, the encoder, the display, its streams, the Pi relay, its internet, recent errors in its log), the relays from this device, and while streaming the picture (frame rate, packet loss, freezes), the decoder, the connection path and the input channels. Red is a problem, yellow is worth knowing. **Copy report** copies everything to send.
 - **"Tunnel unavailable or host is down":** check that the host is running, and paste its current blob. **Settings → Test connection speed** checks the connection without streaming.
 - **"Connection link was rejected":** copy a fresh blob from the host window.
 - **"ICE failed":** the two networks can't link directly; set up a [relay](#when-the-receiver-says-ice-failed-turn-relays).

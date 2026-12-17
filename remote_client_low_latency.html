@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="dk-remote-build" content="2026.12.15.1">
+<meta name="dk-remote-build" content="2026.12.16.1">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -60,6 +60,16 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 #audioHint{max-width:250px;padding:9px 12px;border-radius:8px;background:#222;font-size:12px}
 #inputStatus{max-width:250px;color:#9fe0b0;font-size:12px;line-height:1.35}
 #notice{position:fixed;z-index:37;bottom:12px;left:50%;transform:translateX(-50%);max-width:calc(100vw - 24px);padding:8px 12px;border:1px solid #444;border-radius:8px;background:#181818f0;font-size:13px;pointer-events:none;text-align:center}
+/* Check for problems */
+#checksButton{display:block;width:100%;margin:0 0 10px;padding:12px;border-radius:12px;background:#222}
+#checks{position:fixed;z-index:60;inset:max(10px,env(safe-area-inset-top)) 10px 10px;max-width:640px;margin:0 auto;display:flex;flex-direction:column;padding:16px 18px;border:1px solid #444;border-radius:12px;background:#111f;font-size:14px}
+#checks h2{margin:0 0 4px;font-size:20px}#checksSummary{margin:0 0 10px;color:#ddd;font-weight:600}
+#checksSummary[data-level="bad"]{color:#ff8f85}#checksSummary[data-level="warn"]{color:#ffd479}#checksSummary[data-level="ok"]{color:#8fe3a0}
+#checksList{flex:1;overflow:auto;margin:0;padding:0;list-style:none}
+#checksList li{padding:8px 10px;margin:0 0 6px;border-radius:8px;background:#1b1b1b;border-left:4px solid #666}
+#checksList li[data-level="ok"]{border-color:#3fb950}#checksList li[data-level="warn"]{border-color:#d29922}#checksList li[data-level="bad"]{border-color:#f85149;background:#2a1716}
+#checksList b{font-weight:600}#checksList .cdetail{margin-top:3px;color:#aaa;font:12px/1.45 ui-monospace,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+#checks .row{margin-top:10px}
 /* Diagnostics */
 #debug{position:fixed;z-index:40;top:10px;left:10px;width:min(480px,calc(100vw - 20px));max-height:calc(100vh - 20px);overflow:auto;padding:15px 17px;border:1px solid #444;border-radius:10px;background:#111e;font:13px ui-monospace,Consolas,monospace}
 #debug h2{margin:0 0 5px;font:700 17px system-ui,sans-serif}#debug .hint{margin:0 0 12px;color:#9a9a9a;font-size:11px}
@@ -78,6 +88,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 <label for="code">Connection code</label>
 <textarea id="code" rows="3" placeholder="Paste the connection code from the host window" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
 <button id="connectButton" type="button">Connect</button>
+<button id="checksButton" type="button">Check for problems</button>
 <p id="statusLine" role="status" aria-live="polite"></p>
 <details id="settingsBox"><summary>Settings</summary>
 <label class="check"><input type="checkbox" id="optSound"> Sound</label>
@@ -103,7 +114,8 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 <div id="quickControls" class="hidden"><button id="menu" aria-label="Open controls" title="Controls">⋮</button></div>
 <button id="fullscreenFloat" class="hidden" aria-label="Fullscreen" title="Fullscreen">⛶</button>
 <div id="notice" role="status" class="hidden"></div>
-<div id="controls" class="hidden"><button id="closeMenu">Close menu</button><button id="gameMouse" aria-label="Toggle mouse lock" aria-pressed="false" title="Lock or unlock the game mouse">Mouse: off</button><button id="sound">Sound: on</button><button id="pictureSize" disabled title="Uses native pixels when possible; otherwise fits the screen">Picture: native pixels</button><button id="diagnostics">Diagnostics</button><button id="autoMouse">Follow host mouse: on</button><button id="keyboardSwap">HTML Esc ↔ ~ swap: on</button><label for="scrollSpeed">Scroll speed: <span id="scrollLabel">100%</span></label><input id="scrollSpeed" type="range" min="25" max="200" step="5" value="100" aria-label="Scroll speed"><button id="releaseInput">Release host game input</button><button id="fullscreen">Fullscreen</button><button id="disconnect">Disconnect</button><div id="inputStatus" role="status"></div><div id="audioHint" class="hidden"></div></div>
+<div id="controls" class="hidden"><button id="closeMenu">Close menu</button><button id="gameMouse" aria-label="Toggle mouse lock" aria-pressed="false" title="Lock or unlock the game mouse">Mouse: off</button><button id="sound">Sound: on</button><button id="pictureSize" disabled title="Uses native pixels when possible; otherwise fits the screen">Picture: native pixels</button><button id="diagnostics">Diagnostics</button><button id="menuChecks">Check for problems</button><button id="autoMouse">Follow host mouse: on</button><button id="keyboardSwap">HTML Esc ↔ ~ swap: on</button><label for="scrollSpeed">Scroll speed: <span id="scrollLabel">100%</span></label><input id="scrollSpeed" type="range" min="25" max="200" step="5" value="100" aria-label="Scroll speed"><button id="releaseInput">Release host game input</button><button id="fullscreen">Fullscreen</button><button id="disconnect">Disconnect</button><div id="inputStatus" role="status"></div><div id="audioHint" class="hidden"></div></div>
+<section id="checks" class="hidden" aria-label="Check for problems"><h2>Check for problems</h2><p id="checksSummary" role="status"></p><ol id="checksList"></ol><div class="row"><button id="checksAgain" type="button">Run again</button><button id="checksCopy" type="button">Copy report</button><button id="checksClose" type="button">Close</button></div></section>
 <section id="debug" class="hidden" aria-label="Connection diagnostics"><h2>DK Remote diagnostics</h2><p class="hint">Press Diagnostics to close. Open the menu with ⋮, by holding Alt for half a second, or with a four-finger touch.</p>
 <dl>
 <dt>HTML / Python build</dt><dd id="dBuild">--</dd>
@@ -147,7 +159,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 </dl><p class="note" id="dNote">The sender timeline is estimated from RTP clock mapping. Capture/encode and upstream buffering are not measured by this FFmpeg pipeline. Input-to-screen latency needs a separate measurement.</p></section>
 <script>
 (function(){"use strict";
-var CLIENT_BUILD="2026.12.15.1";
+var CLIENT_BUILD="2026.12.16.1";
 // [2026.12.02] frame rate: a slow device asks the PC for fewer frames instead of stuttering
 var FPS_STEPS=[60,45,30,20,15],fpsChoice=null,streamFps=60,fpsBehind=0,fpsHealthy=0,fpsGraceUntil=0,fpsProbe=null,fpsProbeFailed=false;
 // [2026.12.03] hardware decoder: frames are taken before the browser's WebRTC decoder
@@ -155,7 +167,7 @@ var FPS_STEPS=[60,45,30,20,15],fpsChoice=null,streamFps=60,fpsBehind=0,fpsHealth
 // GPU with WebCodecs, then shown in the same <video>.
 var decoderChoice="auto",hwDecode=false,hw=null,hwCapable=null,hwBroken=false,decodeCaps="";
 var ids=["setup","host","secret","invite","code","connectButton","statusLine","savedHost","optSound","optMenu","optScale","optDecoder","optFps","latencyButton","forgetButton","screenLine","closeMenu","safeProbe","status","stage","video","audio","audioHint","inputStatus","menu","quickControls","notice","controls","autoMouse","sound","pictureSize","diagnostics","gameMouse","keyboardSwap","scrollSpeed","scrollLabel","releaseInput","fullscreen","fullscreenFloat","disconnect","debug","dCapture","dBuild","dController","dMode","dModeNote","dEncoder","dIngress","dRtt","dOneWay","dJitter","dQueue","dBuffer","dBufferTarget","dBufferHint","dAudioBuffer","dDecode","dLocal","dTotal","dSentFps","dFps","dCallbacks","dResolution","dBitrate","dAudio","dDropped","dCodec","dPath","dInput","dHostMouse","dSetup","dState","dNote"];
-ids.push("dVbv","dQueuePeak","dPlayback","dLocalLabel","dRate","dAudioPlayback","dControlRtt","network","clientToken");
+ids.push("checksButton","menuChecks","checks","checksSummary","checksList","checksAgain","checksCopy","checksClose");ids.push("dVbv","dQueuePeak","dPlayback","dLocalLabel","dRate","dAudioPlayback","dControlRtt","network","clientToken");
 var ui={};ids.forEach(function(id){ui[id]=document.getElementById(id);});
 ui.clientToken.value=ui.clientToken.value||(Date.now().toString(36)+"-"+Math.random().toString(36).slice(2)+Math.random().toString(36).slice(2));ui.clientToken.setAttribute("value",ui.clientToken.value);
 var pc=null,control=null,pointer=null,pingTimer=null,statTimer=null,frameCallback=0;
@@ -510,6 +522,80 @@ ui.releaseInput.addEventListener("click",function(){lastEscapePulse=-Infinity;se
 ui.sound.addEventListener("click",function(){var blocked=!!audioPlaybackError||!!(audioContext&&audioContext.state!=="running");if(!blocked){soundEnabled=!soundEnabled;}else{soundEnabled=true;}soundUi();prepareAudio().then(function(ready){if(soundEnabled&&ui.audio.srcObject&&!audioSource){if(ready&&audioContext){playRemoteAudio(ui.audio.srcObject.getAudioTracks()[0]);}else{var play=ui.audio.play();if(play&&play.then){play.then(function(){audioPlaybackError="";updateAudioHint();}).catch(function(){audioPlaybackError="Chromebook blocked audio. Click Sound again or allow sound for this tab.";updateAudioHint();});}}}});});
 ui.menu.addEventListener("click",function(){ui.controls.classList.toggle("hidden");});
 ui.diagnostics.addEventListener("click",function(){ui.debug.classList.toggle("hidden");updateDebug(true);});
+// [2026.12.16.1] Check for problems: every link from this browser to the PC, one by one
+// (this browser, the connection code, the host's address, the access code, the PC's own
+// checks, the relays, and while streaming the live picture, input and connection path).
+// Each result: ok (green), warn (yellow: worth knowing) or bad (red). Copy report copies them all.
+var checksRunning=0;
+function checkRow(name,level,detail){var li=document.createElement("li");li.dataset.level=level;var b=document.createElement("b");b.textContent=(level==="ok"?"✓ ":level==="bad"?"✗ ":level==="warn"?"! ":"… ")+name;li.appendChild(b);if(detail){var d=document.createElement("div");d.className="cdetail";d.textContent=detail;li.appendChild(d);}ui.checksList.appendChild(li);ui.checksList.scrollTop=ui.checksList.scrollHeight;return li;}
+function checkSet(li,name,level,detail){li.textContent="";li.dataset.level=level;var b=document.createElement("b");b.textContent=(level==="ok"?"✓ ":level==="bad"?"✗ ":"! ")+name;li.appendChild(b);if(detail){var d=document.createElement("div");d.className="cdetail";d.textContent=detail;li.appendChild(d);}}
+function checkTimed(url,options,ms){var abort=typeof AbortController!=="undefined"?new AbortController():null,timer=setTimeout(function(){if(abort){abort.abort();}},ms||8000),t0=performance.now();options=Object.assign({mode:"cors",cache:"no-store"},options||{});if(abort){options.signal=abort.signal;}return fetch(url,options).then(function(r){clearTimeout(timer);return {response:r,ms:performance.now()-t0};},function(e){clearTimeout(timer);throw new Error(abort&&abort.signal.aborted?"no answer in "+Math.round((ms||8000)/1000)+" s":(e&&e.message)||"network error");});}
+function checkGather(servers,relayOnly,ms){return new Promise(function(resolve){var conn,found=[],done=false,t0=performance.now();var finish=function(why){if(done){return;}done=true;try{conn.close();}catch(e){}resolve({candidates:found,ms:performance.now()-t0,why:why});};try{conn=new RTCPeerConnection({iceServers:servers,iceTransportPolicy:relayOnly?"relay":"all"});}catch(e){resolve({candidates:[],ms:0,why:"could not start: "+e.message});return;}conn.onicecandidate=function(e){if(!e.candidate){finish("complete");return;}var m=/ typ (\w+)/.exec(e.candidate.candidate||""),proto=/ (udp|tcp) /i.exec(e.candidate.candidate||"");found.push({type:m?m[1]:"?",protocol:proto?proto[1].toLowerCase():"?",address:e.candidate.address||"",url:e.candidate.url||""});if(relayOnly&&found.some(function(c){return c.type==="relay";})){finish("found");}};conn.onicecandidateerror=function(e){found.push({error:(e.errorCode||"")+" "+(e.errorText||"")+" "+(e.url||"")});};try{conn.createDataChannel("check");}catch(e){}conn.createOffer().then(function(o){return conn.setLocalDescription(o);}).catch(function(e){finish("offer failed: "+e.message);});setTimeout(function(){finish("timeout");},ms||9000);});}
+function statsMap(connection){return connection.getStats().then(function(report){var all={};report.forEach(function(s){all[s.id]=s;});return all;});}
+async function runChecks(){var job=++checksRunning;ui.checks.classList.remove("hidden");ui.checksList.textContent="";ui.checksSummary.textContent="Checking...";var results=[],add=function(name,level,detail){if(job!==checksRunning){return null;}results.push({name:name,level:level,detail:detail||""});return checkRow(name,level,detail);};var pend=function(name){return job===checksRunning?checkRow(name,"wait","checking..."):null;},set=function(li,name,level,detail){if(!li||job!==checksRunning){return;}results.push({name:name,level:level,detail:detail||""});checkSet(li,name,level,detail);};
+// ---- this browser ----
+var nav=navigator||{},conn=nav.connection||{};
+add("Page build",(hostInfo&&hostInfo.hostBuild&&hostInfo.hostBuild!==CLIENT_BUILD)?"warn":"ok",CLIENT_BUILD+(hostInfo&&hostInfo.hostBuild?" / host "+hostInfo.hostBuild:"")+" · "+location.origin);
+add("Browser",typeof RTCPeerConnection==="function"?"ok":"bad",(typeof RTCPeerConnection==="function"?"WebRTC works":"no WebRTC in this browser: use Chrome, Edge, Safari or Firefox")+" · "+nav.userAgent);
+add("Internet on this device",nav.onLine===false?"bad":"ok",(nav.onLine===false?"this device says it's offline":"online")+(conn.effectiveType?" · "+conn.effectiveType+(conn.downlink?", about "+conn.downlink+" Mb/s":"")+(conn.rtt?", "+conn.rtt+" ms":""):"")+(conn.type?" · "+conn.type:"")+(conn.saveData?" · Data Saver is on":""));
+add("Hardware video decoder",hwSupported()?(hwBroken?"warn":"ok"):"warn",hwSupported()?(hwBroken?"it failed earlier on this device, so the browser's decoder is used":"available (WebCodecs)")+(decodeCaps?" · "+decodeCaps:""):"not available in this browser (the browser's own decoder is used; fine on most devices)");
+if(window.isSecureContext===false){add("Secure page","warn","this page isn't on https, so some features (clipboard, the hardware decoder) may be off");}
+var screenNow=controllerScreen();add("This screen","ok",screenNow.width+" × "+screenNow.height+" pixels, "+(window.devicePixelRatio||1)+"× · "+(document.hidden?"page hidden":"page visible"));
+// ---- the connection code ----
+var details=null,raw=((ui.code&&ui.code.value)||"").trim()||ui.invite.value;
+if(!raw){add("Connection code","bad","none saved: paste the connection code from the host window first");}
+else{try{details=await decodeConnection(raw);add("Connection code","ok","host "+details.hostname);}catch(e){add("Connection code","bad",e.message);}}
+if(!details||job!==checksRunning){checksDone(job,results);return;}
+var host=details.host,secret=details.proof,headers={"Content-Type":"application/json","X-Remote-Secret":secret,"X-Remote-Host":new URL(host).host.toLowerCase()};
+// ---- the host's address ----
+var li=pend("Host's address answers"),times=[],health=null,healthErr="";
+for(var i=0;i<4&&job===checksRunning;i++){try{var r=await checkTimed(host+"/health",{},8000);times.push(r.ms);if(r.response.ok){health=await r.response.json();}else{healthErr="HTTP "+r.response.status+(r.response.status===502||r.response.status===530?" (the tunnel is up but the PC's host program isn't answering: is it running? is the PC awake?)":"");break;}}catch(e){healthErr=e.message;break;}}
+if(health){var avg=times.reduce(function(a,b){return a+b;},0)/times.length,lo=Math.min.apply(null,times),hi=Math.max.apply(null,times);set(li,"Host's address answers",hi>1500?"warn":"ok",host+" · "+Math.round(lo)+"–"+Math.round(hi)+" ms (avg "+Math.round(avg)+")"+(hi>1500?" · slow: the tunnel or a network is struggling":""));
+add("Host program",health.hostBuild===CLIENT_BUILD?"ok":"warn","build "+health.hostBuild+(health.hostBuild!==CLIENT_BUILD?" but this page is "+CLIENT_BUILD+" (press Update in the host window, then reload this page)":"")+" · "+(health.captureMode||"")+" · "+health.width+" × "+health.height+" @ "+health.fps+" FPS"+(health.display&&health.display.error?" · display error: "+health.display.error:""));}
+else{set(li,"Host's address answers","bad",host+" · "+(healthErr||"no answer")+" · the PC may be off or asleep, the host program closed, or the tunnel down");}
+// ---- the access code and the PC's own checks ----
+li=pend("Access code accepted");
+try{var dr=await checkTimed(host+"/diag",{method:"POST",headers:headers,body:"{}"},25000);if(dr.response.status===403){set(li,"Access code accepted","bad","the PC refused this access code: copy the connection code from the host window again");}
+else if(dr.response.status===404){set(li,"Access code accepted","warn","this host is older than build 2026.12.16.1, so it can't run its own checks (press Update in the host window)");}
+else if(!dr.response.ok){set(li,"Access code accepted","bad","HTTP "+dr.response.status);}
+else{var diag=await dr.response.json();set(li,"Access code accepted","ok","the PC ran its checks in "+diag.ms+" ms");(diag.checks||[]).forEach(function(c){add("PC: "+c.name,c.ok===true?"ok":c.ok===false?"bad":"warn",c.detail);});}}
+catch(e){set(li,"Access code accepted","bad",e.message);}
+// ---- relays ----
+li=pend("Relay logins");var servers=null;
+try{var ir=await checkTimed(host+"/ice",{method:"POST",headers:headers,body:"{}"},12000);var data=ir.response.ok?await ir.response.json():null;if(!data){set(li,"Relay logins","bad","HTTP "+ir.response.status);}else{servers=data.iceServers||[];var relays=servers.filter(function(s){return [].concat(s.urls||s.url||[]).some(function(u){return /^turns?:/.test(u);});});set(li,"Relay logins",data.relay?"ok":"warn",(data.relay?relays.length+" relay server"+(relays.length===1?"":"s")+" for this device":"no relay for receivers: if a direct link can't be made, it won't connect")+(data.hostRelay?" · the PC uses its Pi relay":"")+(data.error?" · relay error: "+data.error:""));}}
+catch(e){set(li,"Relay logins","bad",e.message);}
+if(typeof RTCPeerConnection==="function"&&job===checksRunning){
+li=pend("Public address (STUN)");var st=await checkGather([{urls:"stun:stun.cloudflare.com:3478"}],false,6000);var srflx=st.candidates.filter(function(c){return c.type==="srflx";}),hostC=st.candidates.filter(function(c){return c.type==="host";});
+set(li,"Public address (STUN)",srflx.length?"ok":"warn",srflx.length?"found in "+Math.round(st.ms)+" ms ("+srflx.length+" address"+(srflx.length===1?"":"es")+", "+hostC.length+" local)":"none found ("+st.why+"): this network blocks UDP or STUN, so the video will need a relay");
+(servers||[]).forEach(function(s){var urls=[].concat(s.urls||s.url||[]);if(urls.some(function(u){return /^turns?:/.test(u);})){s.__label=urls.filter(function(u){return /^turns?:/.test(u);}).map(function(u){return u.replace(/\?.*$/,"").replace(/^(turns?:)([^:]+).*?(:\d+)?$/,"$1$2$3");}).filter(function(v,ix,a){return a.indexOf(v)===ix;}).join(", ");}});
+var relaySrv=(servers||[]).filter(function(s){return !!s.__label;});
+for(var k=0;k<relaySrv.length&&job===checksRunning;k++){var s=relaySrv[k],name="Relay works ("+s.__label+")";li=pend(name);var g=await checkGather([{urls:s.urls,username:s.username,credential:s.credential}],true,9000);var rel=g.candidates.filter(function(c){return c.type==="relay";}),errs=g.candidates.filter(function(c){return c.error;});set(li,name,rel.length?"ok":"bad",rel.length?"relay address in "+Math.round(g.ms)+" ms over "+rel.map(function(c){return c.protocol;}).filter(function(v,ix,a){return a.indexOf(v)===ix;}).join("/"):"no relay address ("+g.why+")"+(errs.length?": "+errs.slice(0,3).map(function(c){return c.error.trim();}).join(" | "):"")+" · the relay may be down, out of its data allowance, or blocked on this network");}}
+// ---- while streaming ----
+if(pc&&job===checksRunning){try{await liveChecks(job,add,pend,set);}catch(e){add("Stream checks","bad","the checks themselves failed: "+(e&&e.message||e));}}else if(job===checksRunning){add("Stream","warn","not streaming: connect, then run the checks again (from the ⋮ menu) to check the picture, input and connection path too");}
+checksDone(job,results);}
+async function liveChecks(job,add,pend,set){var connection=pc;add("WebRTC connection",connection.connectionState==="connected"?"ok":"bad","connection "+connection.connectionState+", ICE "+connection.iceConnectionState+", signaling "+connection.signalingState);
+var li=pend("Picture (measuring for 3 s)");var a=await statsMap(connection);await new Promise(function(r){setTimeout(r,3000);});if(job!==checksRunning||connection!==pc){return;}var b=await statsMap(connection);
+var pick=function(all,type,kind){return Object.keys(all).map(function(k){return all[k];}).filter(function(s){return s.type===type&&(!kind||s.kind===kind||s.mediaType===kind);})[0];};
+var va=pick(a,"inbound-rtp","video"),vb=pick(b,"inbound-rtp","video");
+if(!vb){set(li,"Picture","bad","no video is arriving at all");}else{var dt=((vb.timestamp-va.timestamp)/1000)||3,d=function(k){return ((vb[k]||0)-((va&&va[k])||0));};var recvFps=d("framesReceived")/dt,decFps=d("framesDecoded")/dt,lost=d("packetsLost"),got=d("packetsReceived"),lossPct=got+lost>0?lost*100/(got+lost):0,freezes=d("freezeCount"),dropped=d("framesDropped");
+var want=streamFps||60,lvl=decFps<want*0.5||lossPct>5||freezes>0?"bad":decFps<want*0.85||lossPct>1||dropped>3?"warn":"ok";
+set(li,"Picture",lvl,"received "+recvFps.toFixed(1)+" / decoded "+decFps.toFixed(1)+" FPS (asked for "+want+") · "+(vb.frameWidth||"?")+" × "+(vb.frameHeight||"?")+" · packet loss "+lossPct.toFixed(1)+"% · dropped "+dropped+" · freezes "+freezes+" · resend requests "+d("nackCount")+", picture resets "+d("pliCount")+" · bitrate "+(d("bytesReceived")*8/dt/1e6).toFixed(1)+" Mb/s · jitter "+Math.round((vb.jitter||0)*1000)+" ms"+(vb.jitterBufferEmittedCount?" · buffer "+Math.round((vb.jitterBufferDelay/vb.jitterBufferEmittedCount)*1000)+" ms":""));
+add("Video decoder",hw&&hw.errors?"warn":"ok",(hwDecode?"hardware (WebCodecs)":"browser's own")+(vb.decoderImplementation?" · "+vb.decoderImplementation:"")+(vb.powerEfficientDecoder===false?" · software decoding (can't keep up on slow devices: try Settings → Video decoder → Hardware)":"")+(hw&&hw.errors?" · "+hw.errors+" decoder errors":""));}
+var pair=null;Object.keys(b).forEach(function(k){var s=b[k];if(s.type==="transport"&&s.selectedCandidatePairId&&b[s.selectedCandidatePairId]){pair=b[s.selectedCandidatePairId];}});if(!pair){Object.keys(b).forEach(function(k){var s=b[k];if(s.type==="candidate-pair"&&s.state==="succeeded"&&(s.nominated||s.selected)&&!pair){pair=s;}});}
+if(pair){var lc=b[pair.localCandidateId]||{},rc=b[pair.remoteCandidateId]||{},relayed=lc.candidateType==="relay"||rc.candidateType==="relay",rtt=pair.currentRoundTripTime?Math.round(pair.currentRoundTripTime*1000):null;add("Connection path",rtt!==null&&rtt>150?"warn":"ok",(relayed?"through a relay":"direct")+" ("+lc.candidateType+" → "+rc.candidateType+", "+(lc.protocol||"?")+(lc.relayProtocol?" via "+lc.relayProtocol:"")+")"+(rtt!==null?" · round trip "+rtt+" ms":"")+(pair.availableIncomingBitrate?" · room for "+(pair.availableIncomingBitrate/1e6).toFixed(1)+" Mb/s":"")+(lc.protocol==="tcp"||lc.relayProtocol==="tcp"||lc.relayProtocol==="tls"?" · over TCP, which stutters when packets are lost":""));}else{add("Connection path","bad","no working path between this device and the PC");}
+var pongAge=lastPongAt?(Date.now()-lastPongAt)/1000:null;add("Control channel (keyboard, mouse)",control&&control.readyState==="open"&&(pongAge===null||pongAge<5)?"ok":"bad",(control?control.readyState:"none")+(Number.isFinite(controlRtt)?" · ping "+Math.round(controlRtt)+" ms":"")+(pongAge!==null?" · last answer "+pongAge.toFixed(1)+" s ago":""));
+add("Pointer channel",pointer&&pointer.readyState==="open"?(pointer.bufferedAmount>65536?"warn":"ok"):"warn",(pointer?pointer.readyState+" · "+pointer.bufferedAmount+" bytes waiting":"none (the mouse goes over the control channel)"));
+var aud=pick(b,"inbound-rtp","audio");add("Sound",aud?(soundEnabled?"ok":"warn"):"warn",aud?(soundEnabled?"arriving":"arriving, but Sound is off on this page")+(audioPlaybackError?" · "+audioPlaybackError:""):"no sound from the PC"+(hostInfo&&hostInfo.audio?" ("+hostInfo.audio+")":""));
+var v=ui.video;add("Video on screen",v.videoWidth&&!v.paused?"ok":"bad",(v.videoWidth?v.videoWidth+" × "+v.videoHeight:"no picture")+(v.paused?" · paused":"")+" · ready state "+v.readyState);}
+function checksDone(job,results){if(job!==checksRunning){return;}var bad=results.filter(function(r){return r.level==="bad";}).length,warn=results.filter(function(r){return r.level==="warn";}).length;ui.checksSummary.textContent=bad?bad+" problem"+(bad===1?"":"s")+" found"+(warn?", "+warn+" to note":"")+".":warn?"No problems; "+warn+" thing"+(warn===1?"":"s")+" to note.":"Everything checked out.";ui.checksSummary.dataset.level=bad?"bad":warn?"warn":"ok";lastChecks=results;}
+var lastChecks=[];
+function checksReport(){var lines=["DK Remote checks, "+new Date().toString(),ui.checksSummary.textContent,""];lastChecks.forEach(function(r){lines.push((r.level==="ok"?"[ok]   ":r.level==="bad"?"[FAIL] ":"[note] ")+r.name+(r.detail?": "+r.detail.replace(/\n/g,"\n         "):""));});return lines.join("\n");}
+function startChecks(){var job=checksRunning+1;runChecks().catch(function(e){if(job===checksRunning){checkRow("Checks stopped","bad",(e&&e.message)||String(e));ui.checksSummary.textContent="The checks stopped early.";}});}
+ui.checksButton.addEventListener("click",startChecks);
+ui.menuChecks.addEventListener("click",startChecks);
+ui.checksAgain.addEventListener("click",startChecks);
+ui.checksClose.addEventListener("click",function(){checksRunning++;ui.checks.classList.add("hidden");});
+ui.checksCopy.addEventListener("click",function(){var text=checksReport(),done=function(){ui.checksCopy.textContent="Copied";setTimeout(function(){ui.checksCopy.textContent="Copy report";},1500);};if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(text).then(done,function(){window.prompt("Copy the report:",text);});}else{window.prompt("Copy the report:",text);}});
 ui.video.addEventListener("mousemove",function(e){if(document.pointerLockElement===ui.video){if(e.movementX||e.movementY){sendPointer({type:"mouse",action:"relative",dx:e.movementX,dy:e.movementY});}return;}if(gameMouse){return;}var p=pointerPosition(e);if(p.inside){sendPointer({type:"mouse",action:"move",x:p.x,y:p.y});}});
 ui.video.addEventListener("mousedown",function(e){if(audioPlaybackError){prepareAudio();}e.preventDefault();ui.stage.focus();if(gameMouse){if(document.pointerLockElement!==ui.video){lockMouse();return;}}else{var p=pointerPosition(e);if(!p.inside){return;}sendPointer({type:"mouse",action:"move",x:p.x,y:p.y});}pressedButtons[e.button]=true;sendControl({type:"mouse",action:"down",button:e.button});});
 window.addEventListener("mouseup",function(e){delete pressedButtons[e.button];sendControl({type:"mouse",action:"up",button:e.button});});

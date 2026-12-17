@@ -38,7 +38,7 @@ except ImportError:  # Older checkouts without the display manager.
 HOST = "127.0.0.1"
 BIND_HOST = os.environ.get("DK_BIND_HOST", HOST)
 PORT = 8765
-BUILD_VERSION = "2026.12.15.1"
+BUILD_VERSION = "2026.12.16.1"
 IS_MAC = sys.platform == "darwin"
 
 
@@ -2961,6 +2961,108 @@ async def current_ice_servers():
     return TURN_CACHE["servers"], True
 
 
+DIAG_PROBLEM_WORDS = re.compile(r"error|exception|traceback|failed|crash|timed out|not answering|unavailable", re.I)
+DIAG_NOTE_WORDS = re.compile(r"isn't|can't|cannot|couldn't|restart|retry|reconnect|stall|slow", re.I)
+
+
+async def diag(request):
+    """[2026.12.16.1] The receiver's "Check for problems": what this PC can see about
+    itself (needs the access code, like /offer). Each check is ok true, false (a
+    problem) or None (worth knowing, not a problem)."""
+    if request.method == "OPTIONS":
+        return web.Response(status=204)
+    if not request_authorized(request):
+        return web.json_response({"error": "Invalid connection code"}, status=403)
+    started = time.monotonic()
+    checks = []
+
+    def add(name, ok, detail):
+        checks.append({"name": name, "ok": ok, "detail": str(detail)[:1500]})
+
+    add("Host program", True, "build " + BUILD_VERSION + " on " + platform.platform() + ", Python "
+        + platform.python_version() + (", " + str(MAC_CHIP_LABEL) if IS_MAC else ""))
+    try:
+        exe = FFMPEG_EXE or ffmpeg_path()
+        add("FFmpeg", True, exe)
+    except Exception as exc:
+        add("FFmpeg", False, exc)
+    add("Video encoder", bool(ENCODER_CANDIDATES),
+        (", ".join(ENCODER_CANDIDATES) or "no hardware H.264 encoder found")
+        + " (choice: " + ENCODER_PREFERENCE + ", rate " + EFFECTIVE_RATE_MODE + ", " + BITRATE + ")")
+    try:
+        selected = await asyncio.wait_for(asyncio.to_thread(select_capture_display), 8)
+        add("Capture display", True, "%s: %s x %s (%s)" % (CAPTURE_DISPLAY, selected["width"], selected["height"],
+                                                         selected.get("name", "")))
+    except Exception as exc:
+        if CAPTURE_DISPLAY == MANAGED_DISPLAY:
+            add("Capture display", None, "virtual-auto: the virtual display turns on when a receiver connects ("
+                + (str(exc) or type(exc).__name__) + ")")
+        else:
+            add("Capture display", False, "%s: %s" % (CAPTURE_DISPLAY, str(exc) or type(exc).__name__))
+    if not IS_MAC:
+        add("Administrator rights", True if is_admin() else None,
+            "yes" if is_admin() else "no (games running as administrator ignore the mouse and keyboard; "
+            "the tablet posture can't change)")
+    if not sessions:
+        add("Streams", None, "no receiver is streaming right now")
+    for number, (sid, s) in enumerate(list(sessions.items()), 1):
+        pc = s.get("pc")
+        pipeline, track = s.get("pipeline"), s.get("track")
+        state = getattr(pc, "connectionState", "?")
+        ice_state = getattr(pc, "iceConnectionState", "?")
+        idle = time.monotonic() - s.get("last_activity", time.monotonic())
+        parts = ["WebRTC " + str(state), "ICE " + str(ice_state), "last input %.0f s ago" % idle]
+        if pipeline is not None:
+            parts.append("capture restarts %d" % getattr(pipeline, "restarts", 0))
+            fps = getattr(getattr(pipeline, "rate", None), "fps", None)
+            if fps:
+                parts.append("%s FPS" % fps)
+        if track is not None:
+            parts.append("queue %d (peak %d), skipped %d" % (len(getattr(track, "pending", ()) or ()),
+                                                          getattr(track, "peak_queue", 0), getattr(track, "skipped", 0)))
+        sel = s.get("selected") or {}
+        if sel:
+            parts.append("%s x %s" % (sel.get("width"), sel.get("height")))
+        add("Stream %d" % number, state == "connected" and getattr(pipeline, "restarts", 0) < 5, ", ".join(parts))
+    try:
+        config = load_turn_config()
+    except ValueError as exc:
+        config = None
+        add("Relay settings (remote_turn.json)", False, exc)
+    pi = (config or {}).get("pi")
+    if pi:
+        PI_TURN_CHECK["at"] = 0.0
+        answers = await asyncio.to_thread(pi_turn_answers, pi["urls"][0], 1.5)
+        add("Pi relay (for this PC)", answers, pi["urls"][0] + (" answers" if answers else
+            " is not answering (Pi off, moved to a new address, or its dk-remote-turn service is down)"))
+    else:
+        add("Pi relay (for this PC)", None, "not set up")
+    try:
+        _servers, relay = await asyncio.wait_for(current_ice_servers(), 12)
+        add("Relay for receivers", True if relay else None, turn_summary() if relay else
+            "none: receivers connect peer-to-peer only (" + turn_summary() + ")")
+    except Exception as exc:
+        add("Relay for receivers", False, "%s: %s" % (type(exc).__name__, exc))
+    down = pc_internet_down()
+    add("This PC's internet", not down, "down: the internet backup is sending it through the Pi" if down else "up")
+    watcher = internet_watcher_running()
+    add("Internet backup watcher", True if watcher else None, internet_route_text() if watcher else "not running")
+    try:
+        with socket.create_connection(("1.1.1.1", 443), timeout=3):
+            add("Reach the internet from this PC", True, "1.1.1.1:443 answers")
+    except OSError as exc:
+        add("Reach the internet from this PC", False, exc)
+    lines = list(HOST_LOG.lines)[-500:]
+    bad = [line for line in lines if DIAG_PROBLEM_WORDS.search(line)][-30:]
+    notes = [line for line in lines if DIAG_NOTE_WORDS.search(line) and not DIAG_PROBLEM_WORDS.search(line)][-15:]
+    add("Recent problems in the host log", False if bad else (None if notes else True),
+        "\n".join(bad + (["(and to note:)"] + notes if bad and notes else notes)) if bad or notes
+        else "none in the last 500 lines")
+    return web.json_response({"hostBuild": BUILD_VERSION, "checks": checks,
+                              "ms": round((time.monotonic() - started) * 1000)},
+                             headers={"Cache-Control": "no-store"})
+
+
 async def ice(request):
     """Relay logins for the receiver. Needs the access code, like /offer."""
     if request.method == "OPTIONS":
@@ -3387,6 +3489,8 @@ def make_app():
     app.router.add_options("/offer", offer)
     app.router.add_post("/ice", ice)
     app.router.add_options("/ice", ice)
+    app.router.add_post("/diag", diag)
+    app.router.add_options("/diag", diag)
     app.on_shutdown.append(on_shutdown)
     return app
 
